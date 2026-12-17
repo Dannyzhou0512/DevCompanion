@@ -1,0 +1,42 @@
+# -*- coding: utf-8 -*-
+"""集中配置：从项目根目录 .env 加载，严禁打印任何密码或完整 Token。"""
+
+import os
+from pathlib import Path
+from urllib.parse import quote_plus
+
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
+
+# 飞书参数
+FEISHU_APP_ID = os.getenv("FEISHU_APP_ID", "")
+FEISHU_APP_SECRET = os.getenv("FEISHU_APP_SECRET", "")
+BITABLE_APP_TOKEN = os.getenv("BITABLE_APP_TOKEN", "")
+BITABLE_TABLE_ID = os.getenv("BITABLE_TABLE_ID", "")
+
+# 大模型（后续阶段使用）
+LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+
+# PostgreSQL
+POSTGRES_USER = os.getenv("POSTGRES_USER", "dc_admin")
+POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "")
+POSTGRES_DB = os.getenv("POSTGRES_DB", "devcompanion")
+POSTGRES_HOST = os.getenv("POSTGRES_HOST", "127.0.0.1")
+POSTGRES_PORT = int(os.getenv("POSTGRES_PORT", "5432"))
+
+DATABASE_URL = (
+    f"postgresql+psycopg://{quote_plus(POSTGRES_USER)}:{quote_plus(POSTGRES_PASSWORD)}"
+    f"@{POSTGRES_HOST}:{POSTGRES_PORT}/{quote_plus(POSTGRES_DB)}"
+)
+
+# Redis
+REDIS_HOST = os.getenv("REDIS_HOST", "127.0.0.1")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
+REDIS_DB = int(os.getenv("REDIS_DB", "0"))
+
+# 运行常量
+AGENT_HEARTBEAT_TTL = 60
+EVENT_DEDUP_TTL = 86400
