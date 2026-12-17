@@ -78,7 +78,7 @@ dev-companion/
 * **`tests/mock_oom.py`**：接收 `--batch-size`，若 `> 32` 则运行 3 秒后打印标准 PyTorch 报错 `torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB` 并 `sys.exit(1)`；若 `<= 32` 则运行 5 秒后打印 `Training finished! val_acc: 0.8842` 并 `sys.exit(0)`。
 * **`tests/mock_hang.py`**：启动后打印 2 行初始化日志，随后进入 `while True: time.sleep(10)`（模拟数据加载死锁或断网重连，CPU/GPU 占用率为 `0%`）。
 * **`tests/mock_success.py`**：模拟完整训练输出多轮 Epoch 日志，最后打印 `Best Epoch 20 | val_acc: 0.9315 | val_loss: 0.1840`，退出码 `0`。
-* **`tests/mock_secret.py`**：在模拟报错堆栈中故意打印 `OPENAI_API_KEY=sk-proj-98a7b6c5d4e3f2a10000` 和 `DB_URL=postgres://admin:Pass123456@10.24.18.99:5432/exp`，验证脱敏门禁。
+* **`tests/mock_secret.py`**：在模拟报错堆栈中故意打印 `OPENAI_API_KEY=sk-proj-<REDACTED>` 和 `DB_URL=postgres://admin:<REDACTED>@10.24.18.99:5432/exp`，验证脱敏门禁。
 
 ### 1.4 阶段一验收标准
 * 飞书自建应用发布成功，拿到 `App ID`、`App Secret` 及多维表格 `App Token`、`Table ID`。
