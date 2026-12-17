@@ -7,7 +7,7 @@ import threading
 import time
 from collections import deque
 
-from client.sanitizer import sanitize_text
+from .sanitizer import sanitize_text
 
 TAIL_MAX_LINES = 50
 

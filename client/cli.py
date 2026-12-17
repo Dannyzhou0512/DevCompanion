@@ -9,9 +9,9 @@ import time
 
 import httpx
 
-from client import watcher
-from client.config import ClientConfig, load_config
-from client.sanitizer import (
+from . import watcher
+from .config import ClientConfig, load_config
+from .sanitizer import (
     sanitize_args_with_count,
     sanitize_text,
     sanitize_text_with_count,

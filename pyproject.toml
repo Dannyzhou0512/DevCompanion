@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "devcompanion-client"
+version = "1.0.1"
+description = "Lightweight CLI client for DevCompanion: local secret scrubbing, hang detection and remote experiment control."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Danny Zhou" },
+]
+keywords = ["devcompanion", "cli", "research", "training", "feishu", "lark"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "httpx",
+    "python-dotenv",
+]
+
+[project.urls]
+Homepage = "https://github.com/Dannyzhou0512/DevCompanion"
+Repository = "https://github.com/Dannyzhou0512/DevCompanion"
+
+[project.scripts]
+devcompanion = "devcompanion_client.cli:main"
+
+[tool.hatch.build.targets.sdist]
+only-include = ["client"]
+
+[tool.hatch.build.targets.wheel]
+only-include = ["client"]
+
+[tool.hatch.build.targets.wheel.sources]
+"client" = "devcompanion_client"
