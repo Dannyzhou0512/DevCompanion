@@ -1,0 +1,24 @@
+@baseUrl = http://127.0.0.1:8000
+@token = <你的API_TOKEN>
+
+### 1. 健康检查（预期 200，postgres/redis 均为 ok）
+GET {{baseUrl}}/health
+
+### 2. 无 Token 调用注册接口（预期 401）
+POST {{baseUrl}}/api/v1/agents/register
+Content-Type: application/json
+
+{
+  "agent_name": "demo-agent",
+  "hostname": "localhost"
+}
+
+### 3. 带 Token 调用注册接口（把 @token 替换为真实 Token，预期 200）
+POST {{baseUrl}}/api/v1/agents/register
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "agent_name": "demo-agent",
+  "hostname": "localhost"
+}
