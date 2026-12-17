@@ -16,8 +16,20 @@ FEISHU_APP_SECRET = os.getenv("FEISHU_APP_SECRET", "")
 BITABLE_APP_TOKEN = os.getenv("BITABLE_APP_TOKEN", "")
 BITABLE_TABLE_ID = os.getenv("BITABLE_TABLE_ID", "")
 
-# 大模型（后续阶段使用）
+# 大模型（OpenAI-compatible）
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+MAX_AUTO_RETRIES = max(0, _int_env("MAX_AUTO_RETRIES", 2))
 
 # PostgreSQL
 POSTGRES_USER = os.getenv("POSTGRES_USER", "dc_admin")

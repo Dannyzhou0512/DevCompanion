@@ -2,7 +2,8 @@
 """飞书多维表格写入：成功直写，失败登记 bitable_outbox，绝不影响主请求。"""
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
+from typing import Any
 
 import lark_oapi as lark
 from lark_oapi.api.bitable.v1 import AppTableRecord, CreateAppTableRecordRequest
@@ -24,6 +25,9 @@ STATUS_LABELS = {
     "ignored": "已忽略",
     "restarting": "重启中",
     "action_received": "已处置",
+    "cannot_downscale": "无法降参",
+    "circuit_broken": "已熔断",
+    "hang": "假死终止",
     "running": "运行中",
 }
 
@@ -33,6 +37,9 @@ DEFAULT_ACTIONS = {
     "ignored": "已忽略",
     "restarting": "待客户端执行降参重启",
     "action_received": "客户端已回执",
+    "cannot_downscale": "无法降参-需人工介入",
+    "circuit_broken": "熔断-需人工介入",
+    "running": "运行中",
 }
 
 
@@ -54,6 +61,38 @@ def _build_client() -> lark.Client:
     )
 
 
+def _build_reason(
+    task: Task,
+    *,
+    reason: str | None,
+    diagnosis: dict[str, Any] | None,
+) -> str:
+    parts: list[str] = []
+    if diagnosis:
+        error_type = diagnosis.get("error_type") or "UNKNOWN"
+        root_cause = diagnosis.get("root_cause") or ""
+        source = diagnosis.get("source") or "rule_fallback"
+        parts.append(f"诊断={error_type}")
+        if root_cause:
+            parts.append(f"根因={root_cause}")
+        parts.append(f"source={source}")
+
+    extra = reason or task.summary
+    if extra:
+        parts.append(extra)
+    elif task.tail_logs:
+        lines = [line.strip() for line in task.tail_logs.splitlines() if line.strip()]
+        if lines:
+            parts.append(lines[-1])
+    if not parts and task.exit_code is not None:
+        parts.append(f"exit_code={task.exit_code}")
+
+    text = " | ".join(parts)
+    if len(text) > 800:
+        text = text[-800:]
+    return text
+
+
 def _build_fields(
     task: Task,
     user: User | None,
@@ -62,23 +101,12 @@ def _build_fields(
     status_label: str | None = None,
     action_text: str | None = None,
     reason: str | None = None,
+    diagnosis: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     username = user.username if user else "unknown"
     agent_name = agent.agent_name if agent else "unknown"
-    hostname = agent.hostname if agent else ""
 
-    base_reason = reason
-    if not base_reason:
-        if task.summary:
-            base_reason = task.summary
-        elif task.tail_logs:
-            lines = [line.strip() for line in task.tail_logs.splitlines() if line.strip()]
-            base_reason = lines[-1] if lines else ""
-        if not base_reason:
-            base_reason = f"exit_code={task.exit_code}" if task.exit_code is not None else ""
-    if len(base_reason) > 800:
-        base_reason = base_reason[-800:]
-
+    base_reason = _build_reason(task, reason=reason, diagnosis=diagnosis)
     label = status_label or STATUS_LABELS.get(task.status, task.status)
     action = action_text or DEFAULT_ACTIONS.get(task.status, "待处理")
 
@@ -100,6 +128,7 @@ def sync_task_to_bitable(
     status_label: str | None = None,
     action_text: str | None = None,
     reason: str | None = None,
+    diagnosis: dict[str, Any] | None = None,
 ) -> bool:
     """写入一条多维表格记录；任何异常均被捕获并登记到 bitable_outbox。"""
     task_id = task.id
@@ -114,6 +143,7 @@ def sync_task_to_bitable(
             status_label=status_label,
             action_text=action_text,
             reason=reason,
+            diagnosis=diagnosis,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("构建多维表格字段失败 task=%s err=%s", task_id, type(exc).__name__)
@@ -173,7 +203,3 @@ def sync_task_to_bitable(
             except Exception:  # noqa: BLE001
                 pass
         return False
-
-
-def utcnow_utc() -> datetime:
-    return datetime.now(timezone.utc)
