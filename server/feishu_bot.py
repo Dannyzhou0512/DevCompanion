@@ -701,6 +701,16 @@ def _handle_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerRespon
             allowed, new_count = check_restart_budget(chain_key, limit)
             if not allowed:
                 task.status = "circuit_broken"
+                # 熔断后主动通知客户端终止等待并退出
+                redis_client.push_command(
+                    task.agent_id,
+                    {
+                        "task_id": task.id,
+                        "action": "abort",
+                        "reason": "circuit_broken",
+                        "requested_at": requested_at,
+                    },
+                )
                 db.add(
                     TaskEvent(
                         task_id=task.id,

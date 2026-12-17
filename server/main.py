@@ -31,6 +31,10 @@ _SANITIZE_RULES: list[tuple[re.Pattern[str], Any]] = [
         lambda m: "Bearer [REDACTED]",
     ),
     (
+        re.compile(r"(?i)\bAuthorization\s*[:=]\s*[^\r\n]+"),
+        lambda m: "Authorization: [REDACTED]",
+    ),
+    (
         re.compile(
             r"(?i)(\b(?:api[_-]?key|apikey|secret|app[_-]?secret|password|passwd|token|access[_-]?key)\b\s*[:=]\s*)"
             r"([^\s,;\"']+)"
@@ -459,6 +463,26 @@ def report_action_result(
 ):
     task = _get_owned_task(db, task_id, current_user)
     detail_clean = _light_sanitize(body.detail or "")
+
+    if body.action == "abort" or body.status == "circuit_broken":
+        # 熔断已由卡片回调归档并置状态，这里只记录客户端回执，避免重复写多维表格
+        if task.status != "circuit_broken":
+            task.status = "circuit_broken"
+        db.add(
+            TaskEvent(
+                task_id=task.id,
+                event_type="action_result",
+                actor="client",
+                payload={
+                    "action": body.action,
+                    "status": task.status,
+                    "detail": detail_clean,
+                    "requested_at": body.requested_at or "",
+                },
+            )
+        )
+        db.commit()
+        return {"task_id": task.id, "status": task.status}
 
     if body.status in ("action_received", "ignored", "cannot_downscale"):
         new_status = body.status

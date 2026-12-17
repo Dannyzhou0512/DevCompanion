@@ -57,6 +57,7 @@ def _scrub_for_llm(text: str) -> str:
         flags=re.I,
     )
     result = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}", "Bearer [REDACTED]", result)
+    result = re.sub(r"(?i)\bAuthorization\s*[:=]\s*[^\r\n]+", "Authorization: [REDACTED]", result)
     result = re.sub(
         r"(?i)(\b(?:api[_-]?key|secret|app[_-]?secret|password|passwd|token)\b\s*[:=]\s*)([^\s,;\"']+)",
         r"\1[REDACTED]",

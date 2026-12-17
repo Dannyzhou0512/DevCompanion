@@ -121,6 +121,34 @@ def _build_fields(
     }
 
 
+def push_fields_to_bitable(fields: dict[str, Any]) -> tuple[bool, str | None]:
+    """将已构建好的 7 列字段直接写入多维表格，供同步与 Outbox 补发复用。
+
+    返回 (是否成功, 失败原因)。任何异常均被捕获为失败原因，不向调用方抛出。
+    """
+    try:
+        if not isinstance(fields, dict) or not fields:
+            return False, "fields_json 为空或格式非法"
+        client = _build_client()
+        record = AppTableRecord.builder().fields(fields).build()
+        request = (
+            CreateAppTableRecordRequest.builder()
+            .app_token(BITABLE_APP_TOKEN)
+            .table_id(BITABLE_TABLE_ID)
+            .request_body(record)
+            .build()
+        )
+        response = client.bitable.v1.app_table_record.create(request)
+        if not response.success():
+            return (
+                False,
+                f"code={response.code}, msg={response.msg}, log_id={response.get_log_id()}",
+            )
+        return True, None
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"[:2000]
+
+
 def sync_task_to_bitable(
     db: Session,
     task: Task,

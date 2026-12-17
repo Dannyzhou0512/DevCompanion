@@ -7,8 +7,9 @@ from typing import Any
 REDACTED = "[REDACTED]"
 
 _SENSITIVE_KEY = (
-    r"(?:api[_-]?key|apikey|secret|app[_-]?secret|secret[_-]?key|password|passwd|pwd|"
-    r"token|access[_-]?token|refresh[_-]?token|access[_-]?key|webhook)"
+    r"(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|apikey|app[_-]?secret|secret[_-]?key|"
+    r"access[_-]?token|refresh[_-]?token|access[_-]?key|secret|password|passwd|pwd|"
+    r"token|webhook)"
 )
 
 SENSITIVE_FLAGS = {
@@ -58,7 +59,7 @@ _RULES: list[tuple[re.Pattern[str], Any]] = [
         lambda m: "Bearer " + REDACTED,
     ),
     (
-        re.compile(r"(?i)\bAuthorization\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|\S+)"),
+        re.compile(r"(?i)\bAuthorization\s*[:=]\s*[^\r\n]+"),
         lambda m: "Authorization: " + REDACTED,
     ),
     # 带引号的键值赋值（JSON / YAML / Python 字典）

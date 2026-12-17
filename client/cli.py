@@ -21,6 +21,7 @@ HEARTBEAT_INTERVAL_SEC = 20
 POLL_INTERVAL_SEC = 2
 POLL_TIMEOUT_SEC = 600
 DEFAULT_HANG_TIMEOUT = 120.0
+CIRCUIT_BROKEN_EXIT_CODE = 3
 
 
 def _headers(cfg: ClientConfig) -> dict[str, str]:
@@ -402,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
 
             while True:
                 action = command.get("action")
-                if action in ("restart_lower_bs", "ignore"):
+                if action in ("restart_lower_bs", "ignore", "abort"):
                     break
                 print(f"[client] 收到未知指令：{action}", flush=True)
                 try:
@@ -429,6 +430,19 @@ def main(argv: list[str] | None = None) -> int:
                     requested_at,
                 )
                 return 0
+
+            if action == "abort":
+                print("[client] 服务端已触发熔断，终止等待并退出", flush=True)
+                _report_action_result(
+                    http,
+                    cfg,
+                    cmd_task_id,
+                    "abort",
+                    "circuit_broken",
+                    "服务端熔断，客户端终止等待",
+                    requested_at,
+                )
+                return CIRCUIT_BROKEN_EXIT_CODE
 
             # action == restart_lower_bs
             target_bs = command.get("target_batch_size")

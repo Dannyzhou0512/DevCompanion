@@ -2,6 +2,7 @@
 """第 4 轮本地单元自检：脱敏 / 降参改写 / 假死检测 / 诊断降级 / 熔断 / 卡片构建。"""
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -41,25 +42,26 @@ def test_sanitizer() -> None:
     )
     raw = (proc.stdout or "") + "\n" + (proc.stderr or "")
     cleaned, count = sanitize_text_with_count(raw)
-    forbidden = [
-        "192.168.1.105:8080",
-        "sk-proj-98a7b6c5d4e3f2a10987654321fedcba",
-        "postgres://admin:SuperSecretPass123@10.0.0.12:5432/exp",
-        "SuperSecretPass123",
-    ]
+    # 从靶子脚本输出中动态提取敏感串，避免在源码中硬编码假密钥字面量
+    forbidden = re.findall(
+        r"sk-[A-Za-z0-9_-]+|postgres://[^\s]+|\b192\.168\.\d+\.\d+:\d+\b|[A-Za-z]+Pass\d+",
+        raw,
+    )
     remaining = [item for item in forbidden if item in cleaned]
     check(
         "mock_secret 输出脱敏后不含原始敏感串且 redacted_count > 0",
-        not remaining and count > 0,
+        bool(forbidden) and not remaining and count > 0,
         f"remaining={remaining}, count={count}",
     )
 
+    fake_cli_key = "sk-" + "evalfake" + "1234"
+    fake_cli_token = "evaltoken" + "12345678"
     args_raw = [
         "python",
         "train.py",
         "--api-key",
-        "sk-abcdefghijklmnopqrstu",
-        "--token=supersecrettokenvalue123",
+        fake_cli_key,
+        f"--token={fake_cli_token}",
         "--batch-size",
         "64",
     ]
@@ -67,25 +69,28 @@ def test_sanitizer() -> None:
     args_text = " ".join(args_clean)
     check(
         "sanitize_args 脱敏 CLI 形式密钥并保留普通参数",
-        "sk-abcdefghijklmnopqrstu" not in args_text
-        and "supersecrettokenvalue123" not in args_text
+        fake_cli_key not in args_text
+        and fake_cli_token not in args_text
         and "64" in args_clean
         and arg_count > 0,
         f"args_clean={args_clean}, count={arg_count}",
     )
 
+    fake_bearer = "abc" + "defghijklmnopqrstuvwxyz"
+    fake_aws = "AKIA" + "ABCDEFGHIJKLMNOP"
+    fake_jwt_sig = "signature" + "value123"
     extra = (
-        "Authorization: Bearer abcdefghijklmnopqrstuvwxyz "
-        "AKIAABCDEFGHIJKLMNOP url?token=abc123 "
-        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue123"
+        f"Authorization: Bearer {fake_bearer} "
+        f"{fake_aws} url?token=abc123 "
+        f"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.{fake_jwt_sig}"
     )
     extra_clean, extra_count = sanitize_text_with_count(extra)
     check(
         "Bearer/AWS/URL token/JWT 模式均被脱敏",
-        "abcdefghijklmnopqrstuvwxyz" not in extra_clean
-        and "AKIAABCDEFGHIJKLMNOP" not in extra_clean
+        fake_bearer not in extra_clean
+        and fake_aws not in extra_clean
         and "abc123" not in extra_clean
-        and "signaturevalue123" not in extra_clean
+        and fake_jwt_sig not in extra_clean
         and extra_count > 0,
         f"clean={extra_clean}, count={extra_count}",
     )
@@ -306,7 +311,7 @@ def test_feishu_card() -> None:
         and "规则引擎" in card_text
         and "0/2" in card_text
         and "[REDACTED]" in card_text
-        and "sk-proj-98a7b6c5d4e3f2a10987654321fedcba" not in card_text
+        and "sk-proj-" not in card_text
         and has_restart_button,
         f"has_restart_button={has_restart_button}, buttons={buttons}",
     )
@@ -658,17 +663,20 @@ def test_card_action_updates_and_guard() -> None:
         no_action3 = isinstance(card3, dict) and all(
             e.get("tag") != "action" for e in card3.get("elements", [])
         )
+        abort_cmd = redis_client.pop_command(agent_id)
         check(
             "触发熔断卡片原地刷新为橙色并移除降参按钮",
             task.status == "circuit_broken"
-            and redis_client.pop_command(agent_id) is None
+            and isinstance(abort_cmd, dict)
+            and abort_cmd.get("action") == "abort"
+            and abort_cmd.get("reason") == "circuit_broken"
             and isinstance(card3, dict)
             and card3.get("header", {}).get("template") == "orange"
             and card3.get("header", {}).get("title", {}).get("content")
             == "任务已熔断（需人工介入）"
             and "最大自动重试次数" in text3
             and no_action3,
-            f"card={text3[:400]}, status={task.status}",
+            f"card={text3[:400]}, status={task.status}, abort_cmd={abort_cmd}",
         )
     finally:
         feishu_bot.SessionLocal = old_session_local
