@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="640" viewBox="0 0 1440 640" role="img" aria-labelledby="title description">
+  <title id="title">DevCompanion 系统架构</title>
+  <desc id="description">本机监控进程并脱敏后向 FastAPI 上报。中心服务端保存任务和 Outbox，通过 Redis 管理任务级指令。飞书机器人发送卡片，通过长连接回传用户操作。Outbox Worker 把归档写入飞书多维表格。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L8 4 0 8Z" fill="#333"/>
+    </marker>
+    <style>
+      text { font-family: 'Microsoft YaHei', '微软雅黑', 'PingFang SC', sans-serif; fill: #202020; }
+      .title { font-size: 30px; font-weight: 700; }
+      .heading { font-size: 22px; font-weight: 700; }
+      .name { font-size: 21px; font-weight: 700; }
+      .detail { font-size: 16px; fill: #484848; }
+      .label { font-size: 14px; fill: #303030; paint-order: stroke; stroke: white; stroke-width: 5px; stroke-linejoin: round; }
+      .panel { fill: #f7f7f7; stroke: #999; }
+      .node { fill: white; stroke: #555; stroke-width: 1.2; }
+      .flow { fill: none; stroke: #333; stroke-width: 1.4; marker-end: url(#arrow); }
+      .control { stroke-dasharray: 6 4; }
+    </style>
+  </defs>
+  <rect width="1440" height="640" fill="white"/>
+  <text class="title" x="32" y="48">DevCompanion 系统架构</text>
+
+  <rect class="panel" x="32" y="78" width="308" height="500" rx="8"/>
+  <rect class="panel" x="456" y="78" width="574" height="500" rx="8"/>
+  <rect class="panel" x="1146" y="78" width="262" height="500" rx="8"/>
+  <text class="heading" x="58" y="114">本机客户端</text>
+  <text class="heading" x="480" y="114">中心服务端</text>
+  <text class="heading" x="1170" y="114">飞书</text>
+
+  <g class="node">
+    <rect x="58" y="148" width="256" height="78" rx="5"/>
+    <rect x="58" y="276" width="256" height="78" rx="5"/>
+    <rect x="58" y="416" width="256" height="108" rx="5"/>
+    <rect x="480" y="148" width="220" height="78" rx="5"/>
+    <rect x="480" y="276" width="220" height="78" rx="5"/>
+    <rect x="480" y="407" width="220" height="78" rx="5"/>
+    <rect x="784" y="148" width="222" height="78" rx="5"/>
+    <rect x="784" y="481" width="222" height="78" rx="5"/>
+    <rect x="1170" y="148" width="214" height="78" rx="5"/>
+    <rect x="1170" y="481" width="214" height="78" rx="5"/>
+  </g>
+  <g class="name" text-anchor="middle">
+    <text x="186" y="180">devcompanion</text>
+    <text x="186" y="308">watcher</text>
+    <text x="186" y="450">监控与数据哨兵</text>
+    <text x="590" y="180">FastAPI</text>
+    <text x="590" y="308" style="font-size:17px">PostgreSQL + Outbox</text>
+    <text x="590" y="439">Redis</text>
+    <text x="895" y="180">feishu_worker</text>
+    <text x="895" y="513">outbox_worker</text>
+    <text x="1277" y="180">飞书机器人</text>
+    <text x="1277" y="513">飞书多维表格</text>
+  </g>
+  <g class="detail" text-anchor="middle">
+    <text x="186" y="207">启动命令 · 本地脱敏</text>
+    <text x="186" y="335">子进程 · 日志与指标</text>
+    <text x="186" y="478">假死监测 · 重跑观察</text>
+    <text x="186" y="503">下载与清洗结果</text>
+    <text x="590" y="207">鉴权 · 事件与诊断</text>
+    <text x="590" y="335">任务状态 · 待发归档</text>
+    <text x="590" y="466">任务级指令 · 重试计数</text>
+    <text x="895" y="207">长连接 · 回调守卫</text>
+    <text x="895" y="540">并发认领 · 退避重试</text>
+    <text x="1277" y="207">私聊通知 · 卡片操作</text>
+    <text x="1277" y="540">结果对比 · 排坑错题本</text>
+  </g>
+  <g class="flow">
+    <path d="M314 170H478"/>
+    <path d="M186 276V228"/>
+    <path d="M186 354V414"/>
+    <path d="M590 226V274"/>
+    <path d="M590 148V131H1277V146"/>
+    <path d="M895 226V296H702"/>
+    <path d="M895 481V334H702"/>
+    <path d="M1006 520H1168"/>
+  </g>
+  <g class="flow control">
+    <path d="M480 209H316"/>
+    <path d="M480 446H468V221H478"/>
+    <path d="M1170 198H1008"/>
+    <path d="M827 226V446H702"/>
+  </g>
+  <g class="label" text-anchor="middle">
+    <text x="398" y="161">脱敏事件上报</text>
+    <text x="398" y="200">轮询返回指令</text>
+    <text x="235" y="254">日志与退出状态</text>
+    <text x="229" y="389">跟踪进程树</text>
+    <text x="638" y="255">事务落库</text>
+    <text x="1057" y="124">发送飞书卡片</text>
+    <text x="1088" y="188">长连接回调</text>
+    <text x="765" y="288">更新任务</text>
+    <text x="765" y="326">认领待发记录</text>
+    <text x="768" y="437">提交后入队</text>
+    <text x="535" y="397">读取任务指令</text>
+    <text x="1088" y="510">幂等写入</text>
+  </g>
+
+  <path class="flow" d="M32 608H69"/>
+  <text class="detail" x="80" y="613">数据与通知</text>
+  <path class="flow control" d="M190 608H227"/>
+  <text class="detail" x="238" y="613">回调与控制指令</text>
+</svg>
