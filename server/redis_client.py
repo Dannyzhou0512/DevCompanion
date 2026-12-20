@@ -2,6 +2,8 @@
 """同步 redis-py 封装：统一键前缀 dc:，负责幂等、心跳、指令队列与重试计数。"""
 
 import json
+import math
+import time
 from typing import Any
 
 import redis
@@ -43,19 +45,20 @@ class RedisClient:
         return bool(self.client.exists(self._key("hb", agent_id)))
 
     def push_command(self, agent_id: str, cmd: dict[str, Any]) -> None:
-        payload = json.dumps(cmd, ensure_ascii=False)
-        self.client.rpush(self._key("cmd", agent_id), payload)
+        key = self._key("cmd", agent_id, cmd["task_id"])
+        ttl = math.ceil(cmd["expires_at"] - time.time())
+        if ttl > 0:
+            with self.client.pipeline(transaction=True) as pipe:
+                pipe.rpush(key, json.dumps(cmd, ensure_ascii=False))
+                pipe.expire(key, ttl)
+                pipe.execute()
 
-    def pop_command(self, agent_id: str, timeout: int = 0) -> dict[str, Any] | None:
-        key = self._key("cmd", agent_id)
-        if timeout > 0:
-            item = self.client.blpop(key, timeout=timeout)
-            raw = item[1] if item else None
-        else:
-            raw = self.client.lpop(key)
-        if raw is None:
-            return None
-        return json.loads(raw)
+    def pop_command(self, agent_id: str, task_id: str) -> dict[str, Any] | None:
+        raw = self.client.lpop(self._key("cmd", agent_id, task_id))
+        return json.loads(raw) if raw is not None else None
+
+    def set_retry_count(self, task_id: str, count: int) -> None:
+        self.client.set(self._key("retry", task_id), count, ex=EVENT_DEDUP_TTL)
 
     def incr_retry_count(self, task_id: str, ttl: int = EVENT_DEDUP_TTL) -> int:
         key = self._key("retry", task_id)
@@ -72,8 +75,8 @@ class RedisClient:
     def delete_heartbeat_key(self, agent_id: str) -> None:
         self.client.delete(self._key("hb", agent_id))
 
-    def delete_command_queue(self, agent_id: str) -> None:
-        self.client.delete(self._key("cmd", agent_id))
+    def delete_command_queue(self, agent_id: str, task_id: str) -> None:
+        self.client.delete(self._key("cmd", agent_id, task_id))
 
 
 redis_client = RedisClient()

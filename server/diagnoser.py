@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from server import config as server_config
+from server.sanitizer import sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -46,32 +47,7 @@ def extract_batch_size(args_text: str) -> int | None:
 
 
 def _scrub_for_llm(text: str) -> str:
-    """发送给 LLM 前的轻量兜底脱敏。"""
-    if not text:
-        return ""
-    result = text
-    result = re.sub(
-        r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp)://[^\s'\"<>]+",
-        lambda m: m.group(0).split("://", 1)[0] + "://[REDACTED]",
-        result,
-        flags=re.I,
-    )
-    result = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}", "Bearer [REDACTED]", result)
-    result = re.sub(r"(?i)\bAuthorization\s*[:=]\s*[^\r\n]+", "Authorization: [REDACTED]", result)
-    result = re.sub(
-        r"(?i)(\b(?:api[_-]?key|secret|app[_-]?secret|password|passwd|token)\b\s*[:=]\s*)([^\s,;\"']+)",
-        r"\1[REDACTED]",
-        result,
-    )
-    result = re.sub(r"\bAKIA[0-9A-Z]{16}\b", "[REDACTED]", result)
-    result = re.sub(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}", "sk-***REDACTED***", result)
-    result = re.sub(
-        r"\b(?:(?:10|127)\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
-        r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d{2,5})?\b",
-        "[REDACTED]",
-        result,
-    )
-    return result
+    return sanitize_text(text)
 
 
 def _last_error_line(text: str) -> str:
@@ -199,7 +175,7 @@ def _llm_diagnosis(
 
     prompt_payload = {
         "exit_code": exit_code,
-        "failure_type": failure_type,
+        "failure_type": sanitize_text(failure_type or ""),
         "args": safe_args[:500],
         "tail_logs": safe_logs[-3000:],
     }
@@ -257,8 +233,8 @@ def _llm_diagnosis(
     if action != "restart_lower_bs":
         batch_int = None
 
-    root_cause = str(parsed.get("root_cause") or "").strip()
-    suggestion = str(parsed.get("suggestion") or "").strip()
+    root_cause = sanitize_text(str(parsed.get("root_cause") or "")[:4096]).strip()
+    suggestion = sanitize_text(str(parsed.get("suggestion") or "")[:4096]).strip()
     if not root_cause or not suggestion:
         return None
     return {

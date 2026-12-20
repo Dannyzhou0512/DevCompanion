@@ -7,17 +7,20 @@
 """
 
 import argparse
+import hashlib
 import logging
 import sys
 import time
+import uuid
 from typing import Any, Callable
 
-from sqlalchemy import select
+from sqlalchemy import Float, cast, func, select
 from sqlalchemy.orm import Session
 
 from server.bitable_sync import push_fields_to_bitable
 from server.db import SessionLocal
 from server.models import BitableOutbox, utcnow
+from server.sanitizer import sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -33,80 +36,78 @@ def _backoff_delay(attempts: int) -> float:
     return float(min(BACKOFF_MAX_SEC, BACKOFF_BASE_SEC * (2 ** exponent)))
 
 
+RETRY_AT = "_dc_retry_at"
+
+
+def _client_token(row: BitableOutbox) -> str:
+    digest = hashlib.sha256(f"devcompanion-outbox:{row.task_id}:{row.id}".encode()).digest()
+    return str(uuid.UUID(bytes=digest[:16], version=4))
+
+
 def process_outbox_batch(
     db: Session,
     *,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     limit: int = DEFAULT_BATCH_LIMIT,
     sender: Callable[[dict[str, Any]], tuple[bool, str | None]] | None = None,
-    retry_after: dict[int, float] | None = None,
     now: float | None = None,
 ) -> dict[str, int]:
-    """扫描并尝试补发一批待处理 Outbox 记录，返回处理统计。"""
-    send_fn = sender or push_fields_to_bitable
-    current_time = time.monotonic() if now is None else now
-
-    stmt = (
-        select(BitableOutbox)
-        .where(
-            BitableOutbox.status.in_(("pending", "failed")),
-            BitableOutbox.attempts < max_attempts,
-        )
-        .order_by(BitableOutbox.created_at.asc(), BitableOutbox.id.asc())
-        .limit(limit)
-    )
-    rows = db.scalars(stmt).all()
-
+    """Claim one eligible row per transaction and hold its lock through delivery."""
     stats = {"scanned": 0, "sent": 0, "failed": 0, "skipped": 0, "max_reached": 0}
+    for _ in range(limit):
+        current_time = time.time() if now is None else now
+        stmt = (
+            select(BitableOutbox)
+            .where(
+                BitableOutbox.status.in_(("pending", "failed")),
+                BitableOutbox.attempts < max_attempts,
+                func.coalesce(cast(BitableOutbox.fields_json[RETRY_AT].astext, Float), 0)
+                <= current_time,
+            )
+            .order_by(BitableOutbox.created_at.asc(), BitableOutbox.id.asc())
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        row = db.scalar(stmt)
+        if row is None:
+            db.rollback()
+            break
 
-    for row in rows:
-        if retry_after is not None and retry_after.get(row.id, 0.0) > current_time:
-            stats["skipped"] += 1
-            continue
-
+        row_id = row.id
         stats["scanned"] += 1
-        fields = row.fields_json if isinstance(row.fields_json, dict) else {}
+        fields = dict(row.fields_json) if isinstance(row.fields_json, dict) else {}
+        fields.pop(RETRY_AT, None)
         try:
-            ok, error = send_fn(fields)
+            if sender is None:
+                ok, error = push_fields_to_bitable(fields, client_token=_client_token(row))
+            else:
+                ok, error = sender(fields)
         except Exception as exc:  # noqa: BLE001
             ok, error = False, f"{type(exc).__name__}: {exc}"
 
-        row.attempts = int(row.attempts or 0) + 1
+        row.attempts += 1
         if ok:
             row.status = "sent"
             row.last_error = None
             row.sent_at = utcnow()
-            stats["sent"] += 1
-            if retry_after is not None:
-                retry_after.pop(row.id, None)
         else:
-            row.last_error = (error or "unknown error")[:2000]
-            stats["failed"] += 1
-            if row.attempts >= max_attempts:
-                row.status = "failed"
-                stats["max_reached"] += 1
-                if retry_after is not None:
-                    retry_after.pop(row.id, None)
-            else:
-                row.status = "pending"
-                if retry_after is not None:
-                    retry_after[row.id] = current_time + _backoff_delay(row.attempts)
+            row.last_error = sanitize_text((error or "unknown error")[:4096])[:2000]
+            row.status = "failed" if row.attempts >= max_attempts else "pending"
+            if row.status == "pending":
+                attempted_at = time.time() if now is None else now
+                fields[RETRY_AT] = attempted_at + _backoff_delay(row.attempts)
+        row.fields_json = fields
+        terminal_failure = row.status == "failed"
 
         try:
             db.commit()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("outbox commit 失败 id=%s err=%s", row.id, type(exc).__name__)
-            try:
-                db.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-        logger.info(
-            "outbox id=%s task=%s status=%s attempts=%s",
-            row.id,
-            row.task_id,
-            row.status,
-            row.attempts,
-        )
+            db.rollback()
+            logger.warning("outbox commit failed id=%s err=%s", row_id, type(exc).__name__)
+            stats["failed"] += 1
+            break
+        stats["sent" if ok else "failed"] += 1
+        stats["max_reached"] += int(terminal_failure)
 
     return stats
 
@@ -126,7 +127,6 @@ def run_once(*, max_attempts: int, limit: int) -> int:
 
 
 def run_forever(*, interval: int, max_attempts: int, limit: int) -> int:
-    retry_after: dict[int, float] = {}
     print(
         f"[outbox] worker 启动：interval={interval}s max_attempts={max_attempts} limit={limit}",
         flush=True,
@@ -138,8 +138,6 @@ def run_forever(*, interval: int, max_attempts: int, limit: int) -> int:
                     db,
                     max_attempts=max_attempts,
                     limit=limit,
-                    retry_after=retry_after,
-                    now=time.monotonic(),
                 )
             print(f"[outbox] {_format_stats(stats)}", flush=True)
             time.sleep(interval)

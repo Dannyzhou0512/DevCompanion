@@ -146,11 +146,13 @@ def test_rewrite_batch_size() -> None:
 
 def test_watcher_hang() -> None:
     from client import watcher
+    from client.monitor import Activity, MonitorSettings, RunMonitor
 
     started = time.monotonic()
     result = watcher.run_command(
         [sys.executable, "tests/mock_hang.py"],
-        hang_timeout=3,
+        monitor=RunMonitor(MonitorSettings(3, sample_interval=0.1, wait=1, auto_terminate=True)),
+        sampler_factory=lambda _: lambda: Activity(0, 0, "per_pid"),
     )
     elapsed = time.monotonic() - started
     check(
@@ -424,7 +426,7 @@ def test_card_action_updates_and_guard() -> None:
     from server.redis_client import redis_client
 
     old_session_local = feishu_bot.SessionLocal
-    old_archive = feishu_bot._archive_task_async
+    old_archive = feishu_bot.enqueue_task_archive
     old_limit = server_config.MAX_AUTO_RETRIES
     server_config.MAX_AUTO_RETRIES = 2
 
@@ -433,11 +435,11 @@ def test_card_action_updates_and_guard() -> None:
     cleanup_agents: list[str] = []
     cleanup_retries: list[str] = []
 
-    def fake_archive(task_id, action_text, status_label, diagnosis=None):
-        archive_calls.append((task_id, action_text, status_label))
+    def fake_archive(db, task, *, action_text, status_label, diagnosis=None):
+        archive_calls.append((task.id, action_text, status_label))
 
     try:
-        feishu_bot._archive_task_async = fake_archive
+        feishu_bot.enqueue_task_archive = fake_archive
         suffix = uuid.uuid4().hex
         user = SimpleNamespace(id=1, username="alice", feishu_open_id="ou_test_alice", is_active=True)
         open_id = "ou_test_alice"
@@ -473,7 +475,7 @@ def test_card_action_updates_and_guard() -> None:
         session = _FakeSession(task, user, agent, hang_diag)
         feishu_bot.SessionLocal = lambda: session
         redis_client.reset_retry_count(task_id)
-        redis_client.delete_command_queue(agent_id)
+        redis_client.delete_command_queue(agent_id, task_id)
         redis_client.delete_event_key(event_id)
 
         resp = feishu_bot._handle_card_action(
@@ -483,7 +485,7 @@ def test_card_action_updates_and_guard() -> None:
                 {"task_id": task_id, "agent_id": agent_id, "action": "ignore"},
             )
         )
-        queue_cmd = redis_client.pop_command(agent_id)
+        queue_cmd = redis_client.pop_command(agent_id, task_id)
         check(
             "ignore 动作向客户端队列推送 ignore 指令",
             isinstance(queue_cmd, dict)
@@ -546,7 +548,7 @@ def test_card_action_updates_and_guard() -> None:
         session = _FakeSession(task, user, agent, oom_diag)
         feishu_bot.SessionLocal = lambda: session
         redis_client.reset_retry_count(task_id)
-        redis_client.delete_command_queue(agent_id)
+        redis_client.delete_command_queue(agent_id, task_id)
         for evt in (evt1, evt2):
             redis_client.delete_event_key(evt)
 
@@ -562,7 +564,7 @@ def test_card_action_updates_and_guard() -> None:
                 },
             )
         )
-        cmd1 = redis_client.pop_command(agent_id)
+        cmd1 = redis_client.pop_command(agent_id, task_id)
         check(
             "restart 动作推送含目标 batch-size 与重试次数的指令",
             isinstance(cmd1, dict)
@@ -602,7 +604,7 @@ def test_card_action_updates_and_guard() -> None:
                 },
             )
         )
-        cmd_after = redis_client.pop_command(agent_id)
+        cmd_after = redis_client.pop_command(agent_id, task_id)
         retry_after = int(redis_client.client.get(f"dc:retry:{task_id}") or 0)
         check(
             "任务级状态守卫拦截重复点击且不重复推队列/递增重试/归档",
@@ -643,7 +645,7 @@ def test_card_action_updates_and_guard() -> None:
         redis_client.reset_retry_count(task_id)
         redis_client.incr_retry_count(task_id)
         redis_client.incr_retry_count(task_id)
-        redis_client.delete_command_queue(agent_id)
+        redis_client.delete_command_queue(agent_id, task_id)
         redis_client.delete_event_key(evt3)
 
         resp3 = feishu_bot._handle_card_action(
@@ -663,7 +665,7 @@ def test_card_action_updates_and_guard() -> None:
         no_action3 = isinstance(card3, dict) and all(
             e.get("tag") != "action" for e in card3.get("elements", [])
         )
-        abort_cmd = redis_client.pop_command(agent_id)
+        abort_cmd = redis_client.pop_command(agent_id, task_id)
         check(
             "触发熔断卡片原地刷新为橙色并移除降参按钮",
             task.status == "circuit_broken"
@@ -680,7 +682,7 @@ def test_card_action_updates_and_guard() -> None:
         )
     finally:
         feishu_bot.SessionLocal = old_session_local
-        feishu_bot._archive_task_async = old_archive
+        feishu_bot.enqueue_task_archive = old_archive
         server_config.MAX_AUTO_RETRIES = old_limit
         for event_id in cleanup_event_ids:
             try:
@@ -689,7 +691,7 @@ def test_card_action_updates_and_guard() -> None:
                 pass
         for agent_id in cleanup_agents:
             try:
-                redis_client.delete_command_queue(agent_id)
+                redis_client.delete_command_queue(agent_id, task_id)
             except Exception:  # noqa: BLE001
                 pass
         for task_id in cleanup_retries:

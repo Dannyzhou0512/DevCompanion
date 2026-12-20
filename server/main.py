@@ -1,70 +1,77 @@
 # -*- coding: utf-8 -*-
 """FastAPI 中心网关：健康检查、Agent/任务 API、智能诊断与飞书告警联动。"""
 
-import re
-from typing import Any
+import logging
+import shlex
+import time
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from server import config as server_config
+from server import config as server_config, run_monitor
 from server.auth import get_current_user
-from server.bitable_sync import sync_task_to_bitable
+from server.bitable_sync import enqueue_task_archive
 from server.db import engine, get_db
 from server.diagnoser import diagnose_failure
-from server.feishu_bot import send_failure_card
+from server.experiment_results import clean_results
+from server.feishu_bot import send_failure_card, send_success_card
 from server.models import Agent, Task, TaskEvent, User, utcnow
 from server.redis_client import redis_client
+from server.sanitizer import sanitize_argv, sanitize_text
+from server.task_state import active_incident, latest_payload, root_for_task, task_command
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="DevCompanion Server", version="0.4.0")
 
-_SANITIZE_RULES: list[tuple[re.Pattern[str], Any]] = [
-    (
-        re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp)://[^\s'\"<>]+", re.I),
-        lambda m: m.group(0).split("://", 1)[0] + "://[REDACTED]",
-    ),
-    (
-        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"),
-        lambda m: "Bearer [REDACTED]",
-    ),
-    (
-        re.compile(r"(?i)\bAuthorization\s*[:=]\s*[^\r\n]+"),
-        lambda m: "Authorization: [REDACTED]",
-    ),
-    (
-        re.compile(
-            r"(?i)(\b(?:api[_-]?key|apikey|secret|app[_-]?secret|password|passwd|token|access[_-]?key)\b\s*[:=]\s*)"
-            r"([^\s,;\"']+)"
-        ),
-        lambda m: m.group(1) + "[REDACTED]",
-    ),
-    (
-        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-        lambda m: "AKIA***REDACTED***",
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}"),
-        lambda m: m.group(0)[:3] + "***REDACTED***",
-    ),
-    (
-        re.compile(
-            r"\b(?:(?:10|127)\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
-            r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d{2,5})?\b"
-        ),
-        lambda m: "[REDACTED]",
-    ),
-]
+MAX_REQUEST_BYTES = 512 * 1024
 
 
-def _light_sanitize(value: str | None) -> str:
-    """服务端兜底脱敏，防止旧版/异常客户端绕过本地脱敏。"""
-    result = value or ""
-    for pattern, repl in _SANITIZE_RULES:
-        result = pattern.sub(repl, result)
-    return result
+class LimitRequestBody:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > MAX_REQUEST_BYTES:
+                await JSONResponse({"detail": "请求体过大"}, status_code=413)(scope, receive, send)
+                return
+            body.extend(chunk)
+            if not message.get("more_body"):
+                break
+
+        async def replay():
+            nonlocal body
+            if body is None:
+                return await receive()
+            message = {"type": "http.request", "body": bytes(body), "more_body": False}
+            body = None
+            return message
+
+        await self.app(scope, replay, send)
+
+
+app.add_middleware(LimitRequestBody)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request, _exc):
+    return JSONResponse({"detail": "请求格式无效"}, status_code=422)
 
 
 class AgentRegisterIn(BaseModel):
@@ -75,31 +82,41 @@ class AgentRegisterIn(BaseModel):
 class TaskStartIn(BaseModel):
     agent_id: str
     task_name: str = Field(default="", max_length=255)
-    command: str = ""
-    args: str = ""
+    command: str = Field(default="", max_length=4096)
+    args: str = Field(default="", max_length=131072)
+    argv: list[str] | None = Field(default=None, max_length=1024)
     git_commit: str = Field(default="", max_length=64)
     failure_type: str | None = None
     retry_count: int = 0
     root_task_id: str | None = None
     parent_task_id: str | None = None
+    monitor_protocol: Literal[1] | None = None
+    health_window_sec: float = Field(default=60, gt=0, le=3600)
 
 
 class TaskFinishIn(BaseModel):
     exit_code: int
-    tail_logs: str = ""
+    tail_logs: str = Field(default="", max_length=131072)
     duration_sec: float | None = None
     git_commit: str | None = None
     failure_type: str | None = None
     retry_count: int | None = None
     root_task_id: str | None = None
     parent_task_id: str | None = None
+    final_metrics: dict[str, Any] = Field(default_factory=dict, max_length=16)
+    best_metrics: dict[str, Any] = Field(default_factory=dict, max_length=16)
+    hyperparameters: dict[str, Any] = Field(default_factory=dict, max_length=12)
+    monitor_command_id: str | None = Field(default=None, max_length=64)
+    monitor_cleanup_failed: bool = False
+    recovery_result: Literal["recovered", "fast_crash", "recovery_stalled"] | None = None
 
 
 class ActionResultIn(BaseModel):
     action: str
     status: str | None = None
-    detail: str | None = None
-    requested_at: str | None = None
+    detail: str | None = Field(default=None, max_length=4096)
+    requested_at: str | None = Field(default=None, max_length=64)
+    command_id: str | None = Field(default=None, max_length=64)
 
 
 def _get_owned_agent(db: Session, agent_id: str, user: User) -> Agent:
@@ -109,30 +126,21 @@ def _get_owned_agent(db: Session, agent_id: str, user: User) -> Agent:
     return agent
 
 
-def _get_owned_task(db: Session, task_id: str, user: User) -> Task:
-    task = db.get(Task, task_id)
+def _get_owned_task(db: Session, task_id: str, user: User, *, lock: bool = False) -> Task:
+    task = db.get(Task, task_id, with_for_update=lock)
     if task is None or task.user_id != user.id:
         raise HTTPException(status_code=404, detail="任务不存在或无权访问")
     return task
 
 
-def _resolve_root_task_id(db: Session, task: Task, provided: str | None = None) -> str:
-    if provided:
-        return provided
-    event = db.scalar(
-        select(TaskEvent)
-        .where(
-            TaskEvent.task_id == task.id,
-            TaskEvent.event_type == "task_started",
-        )
-        .order_by(TaskEvent.id.desc())
-        .limit(1)
-    )
-    if event and isinstance(event.payload, dict):
-        root = event.payload.get("root_task_id")
-        if root:
-            return str(root)
-    return task.id
+def _validated_root(db: Session, task: Task, provided: str | None) -> str:
+    try:
+        root_id = root_for_task(db, task)
+    except ValueError as exc:
+        raise HTTPException(409, "任务链无效") from exc
+    if provided is not None and provided != root_id:
+        raise HTTPException(409, "任务链不匹配")
+    return root_id
 
 
 def _latest_diagnosis(db: Session, task_id: str) -> dict[str, Any] | None:
@@ -186,11 +194,12 @@ def register_agent(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    hostname = body.hostname or ""
+    hostname = sanitize_text(body.hostname)[:255]
+    agent_name = sanitize_text(body.agent_name)[:128]
     agent = db.scalar(
         select(Agent).where(
             Agent.user_id == current_user.id,
-            Agent.agent_name == body.agent_name,
+            Agent.agent_name == agent_name,
             Agent.hostname == hostname,
         )
     )
@@ -198,7 +207,7 @@ def register_agent(
     if agent is None:
         agent = Agent(
             user_id=current_user.id,
-            agent_name=body.agent_name,
+            agent_name=agent_name,
             hostname=hostname,
             last_seen_at=now,
         )
@@ -236,10 +245,27 @@ def start_task(
     db: Session = Depends(get_db),
 ):
     agent = _get_owned_agent(db, body.agent_id, current_user)
-    args_clean = _light_sanitize(body.args)
-    command_clean = _light_sanitize(body.command)
-    task_name_clean = _light_sanitize(body.task_name)[:255]
-    retry_count = max(0, int(body.retry_count or 0))
+    args_clean = (
+        shlex.join(sanitize_argv(body.argv)) if body.argv is not None else sanitize_text(body.args)
+    )
+    command_clean = sanitize_text(body.command)
+    task_name_clean = sanitize_text(body.task_name)[:255]
+    retry_count = 0
+    root_task_id = None
+    if body.parent_task_id:
+        parent = _get_owned_task(db, body.parent_task_id, current_user, lock=True)
+        if parent.agent_id != agent.id or parent.status not in ("restarting", "action_received"):
+            raise HTTPException(409, "父任务不属于当前 Agent")
+        root_task_id = _validated_root(db, parent, body.root_task_id)
+        existing_child = db.scalar(select(TaskEvent.id).where(
+            TaskEvent.event_type == "task_started",
+            TaskEvent.payload["parent_task_id"].astext == parent.id,
+        ).limit(1))
+        if existing_child is not None:
+            raise HTTPException(409, "父任务已创建重试任务")
+        retry_count = parent.retry_count
+    elif body.root_task_id:
+        raise HTTPException(409, "任务链不匹配")
 
     task = Task(
         user_id=current_user.id,
@@ -247,14 +273,14 @@ def start_task(
         task_name=task_name_clean,
         command=command_clean,
         args=args_clean,
-        git_commit=(body.git_commit or "")[:64],
+        git_commit=sanitize_text(body.git_commit)[:64],
         status="running",
         retry_count=retry_count,
         started_at=utcnow(),
     )
     db.add(task)
     db.flush()
-    root_task_id = body.root_task_id or task.id
+    root_task_id = root_task_id or task.id
     db.add(
         TaskEvent(
             task_id=task.id,
@@ -263,11 +289,13 @@ def start_task(
             payload={
                 "command": command_clean,
                 "args": args_clean,
-                "git_commit": body.git_commit,
-                "failure_type": body.failure_type,
+                "git_commit": task.git_commit,
+                "failure_type": sanitize_text(body.failure_type or ""),
                 "retry_count": retry_count,
                 "root_task_id": root_task_id,
                 "parent_task_id": body.parent_task_id,
+                "monitor_protocol": body.monitor_protocol,
+                "health_window_sec": body.health_window_sec if body.parent_task_id else None,
             },
         )
     )
@@ -278,7 +306,19 @@ def start_task(
         "status": task.status,
         "root_task_id": root_task_id,
         "retry_count": retry_count,
+        "monitor_protocol": body.monitor_protocol,
     }
+
+
+@app.post("/api/v1/tasks/{task_id}/monitor")
+def report_monitor_event(
+    task_id: str,
+    body: run_monitor.MonitorEventIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    task = _get_owned_task(db, task_id, current_user, lock=True)
+    return run_monitor.record(db, task, current_user, body)
 
 
 @app.post("/api/v1/tasks/{task_id}/finish")
@@ -288,7 +328,18 @@ def finish_task(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    task = _get_owned_task(db, task_id, current_user)
+    task = _get_owned_task(db, task_id, current_user, lock=True)
+    root_task_id = _validated_root(db, task, body.root_task_id)
+    if task.status != "running":
+        failed_notify = latest_payload(db, task.id, "card_notify_failed", "monitor_manual_failure")
+        pending = _pending_task_command(db, task.id)
+        return {
+            "status": task.status,
+            "awaiting_command": bool(pending or
+                                     (task.status == "failed" and current_user.feishu_open_id
+                                      and not failed_notify)),
+            "retry_count": task.retry_count,
+        }
     finished_at = utcnow()
     if body.duration_sec is not None:
         duration_sec: float | None = body.duration_sec
@@ -297,18 +348,15 @@ def finish_task(
     else:
         duration_sec = None
 
-    tail_clean = _light_sanitize(body.tail_logs or "")
-    failure_type = _light_sanitize(body.failure_type) if body.failure_type else None
-    if body.retry_count is not None:
-        task.retry_count = max(0, int(body.retry_count))
+    tail_clean = sanitize_text(body.tail_logs or "")
+    failure_type = sanitize_text(body.failure_type) if body.failure_type else None
 
     task.exit_code = body.exit_code
     task.tail_logs = tail_clean
     task.finished_at = finished_at
     if body.git_commit:
-        task.git_commit = _light_sanitize(body.git_commit)[:64]
+        task.git_commit = sanitize_text(body.git_commit)[:64]
 
-    root_task_id = _resolve_root_task_id(db, task, body.root_task_id)
     event_payload: dict[str, Any] = {
         "exit_code": body.exit_code,
         "duration_sec": duration_sec,
@@ -317,7 +365,46 @@ def finish_task(
         "root_task_id": root_task_id,
     }
 
+    if body.monitor_command_id:
+        receipt = latest_payload(db, task.id, "action_result")
+        if (receipt.get("command_id") != body.monitor_command_id
+                or receipt.get("action") not in ("force_restart", "abort")
+                or not receipt.get("incident_id")):
+            raise HTTPException(409, "缺少对应的运行中处置回执")
+        outcome = "force_restart" if receipt["action"] == "force_restart" else "budget_exhausted"
+        if body.monitor_cleanup_failed:
+            outcome = "cleanup_failed"
+        return run_monitor.finish_failure(db, task, current_user, event_payload, root_task_id, outcome)
+    if body.monitor_cleanup_failed:
+        started = latest_payload(db, task.id, "task_started")
+        if started.get("monitor_protocol") != 1 or failure_type != "hang":
+            raise HTTPException(409, "进程树清理结果不属于当前任务")
+        return run_monitor.finish_failure(db, task, current_user, event_payload, root_task_id, "cleanup_failed")
+
+    notify_health = None
+    if body.recovery_result:
+        started = latest_payload(db, task.id, "task_started")
+        if started.get("monitor_protocol") != 1 or not started.get("parent_task_id"):
+            raise HTTPException(409, "恢复结果不属于当前任务")
+        previous = latest_payload(db, task.id, "monitor_health").get("phase")
+        phase = body.recovery_result
+        if body.exit_code == 0 and phase == "fast_crash":
+            raise HTTPException(409, "正常退出不能触发快速连崩")
+        if previous in ("recovered", "recovery_stalled") and previous != phase:
+            raise HTTPException(409, "恢复结果与已记录阶段冲突")
+        if previous != phase:
+            run_monitor.add_event(db, task, "monitor_health", {"phase": phase})
+            notify_health = phase
+        event_payload["recovery_result"] = phase
+        if phase == "fast_crash" or (phase == "recovery_stalled" and body.exit_code != 0):
+            result = run_monitor.finish_failure(db, task, current_user, event_payload, root_task_id, phase)
+            if phase == "recovery_stalled" and notify_health:
+                run_monitor.notify(current_user, task, phase)
+            return result
+
     if body.exit_code == 0:
+        experiment = clean_results(body.final_metrics, body.best_metrics, body.hyperparameters)
+        event_payload.update(experiment)
         task.status = "succeeded"
         task.summary = f"exit_code=0 | 总重试次数={task.retry_count}"
         db.add(
@@ -328,20 +415,27 @@ def finish_task(
                 payload=event_payload,
             )
         )
-        db.commit()
-
-        redis_client.reset_retry_count(root_task_id)
         reason = f"最终参数: {(task.args or '')[:300]} | 总重试次数: {task.retry_count}"
         action_text = (
             f"自动归档（总重试 {task.retry_count} 次）" if task.retry_count else "自动归档"
         )
-        sync_task_to_bitable(
+        enqueue_task_archive(
             db,
             task,
             status_label="成功",
             action_text=action_text,
             reason=reason,
+            experiment=experiment,
         )
+        db.commit()
+        if notify_health:
+            run_monitor.notify(current_user, task, notify_health)
+        if current_user.feishu_open_id:
+            send_success_card(current_user.feishu_open_id, task, duration_sec, experiment)
+        try:
+            redis_client.reset_retry_count(root_task_id)
+        except RedisError:
+            logger.warning("Redis retry counter reset failed")
         return {
             "status": "succeeded",
             "awaiting_command": False,
@@ -366,10 +460,8 @@ def finish_task(
             payload=event_payload,
         )
     )
-    db.commit()
-
     if failure_type == "hang" or diagnosis.get("error_type") == "PROCESS_HANG":
-        sync_task_to_bitable(
+        enqueue_task_archive(
             db,
             task,
             status_label="假死终止",
@@ -377,6 +469,10 @@ def finish_task(
             reason=task.summary,
             diagnosis=diagnosis,
         )
+
+    db.commit()
+    if notify_health:
+        run_monitor.notify(current_user, task, notify_health)
 
     user = current_user
     if not user.feishu_open_id:
@@ -443,15 +539,49 @@ def finish_task(
     }
 
 
+def _pending_task_command(db: Session, task_id: str) -> dict:
+    command = task_command(db, task_id)
+    if not command or command["expires_at"] <= time.time():
+        return {}
+    if latest_payload(db, task_id, "action_result").get("command_id") == command["command_id"]:
+        return {}
+    return command
+
+
 @app.get("/api/v1/agents/{agent_id}/commands")
 def get_agent_commands(
     agent_id: str,
+    task_id: str | None = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    *, incident_id: str | None = None,
 ):
     _get_owned_agent(db, agent_id, current_user)
-    command = redis_client.pop_command(agent_id)
+    if task_id is None:
+        return {"command": None}
+    task = _get_owned_task(db, task_id, current_user)
+    if task.agent_id != agent_id:
+        raise HTTPException(404, "任务不属于该 Agent")
+
+    command = _pending_task_command(db, task.id)
+    if not command or command.get("incident_id") != incident_id:
+        return {"command": None}
+    if incident_id and active_incident(db, task).get("incident_id") != incident_id:
+        return {"command": None}
+    try:
+        queued = redis_client.pop_command(agent_id, task.id)
+    except (RedisError, ValueError):
+        queued = None
+    if isinstance(queued, dict) and queued == command:
+        return {"command": queued}
     return {"command": command}
+
+
+_ACTION_TRANSITIONS = {
+    "abort": ("circuit_broken", {"circuit_broken"}),
+    "ignore": ("ignored", {"ignored"}),
+    "restart_lower_bs": ("restarting", {"action_received", "cannot_downscale"}),
+}
 
 
 @app.post("/api/v1/tasks/{task_id}/action_result")
@@ -461,89 +591,46 @@ def report_action_result(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    task = _get_owned_task(db, task_id, current_user)
-    detail_clean = _light_sanitize(body.detail or "")
+    task = _get_owned_task(db, task_id, current_user, lock=True)
+    result = {"task_id": task.id, "status": task.status}
+    previous = latest_payload(db, task.id, "action_result")
+    if body.command_id and previous.get("command_id") == body.command_id:
+        if (previous.get("action"), previous.get("status")) != (body.action, body.status):
+            raise HTTPException(409, "回执与已记录结果冲突")
+        if previous.get("incident_id"):
+            result["status"] = previous["status"]
+        return result
+    command = task_command(db, task.id)
+    if command.get("incident_id"):
+        return run_monitor.acknowledge(db, task, current_user, body, command)
+    transition = _ACTION_TRANSITIONS.get(body.action)
+    if (not transition or not command or command["action"] != body.action
+            or command["command_id"] != body.command_id
+            or task.status != transition[0] or body.status not in transition[1]):
+        raise HTTPException(409, "指令或任务状态不允许此回执")
 
-    if body.action == "abort" or body.status == "circuit_broken":
-        # 熔断已由卡片回调归档并置状态，这里只记录客户端回执，避免重复写多维表格
-        if task.status != "circuit_broken":
-            task.status = "circuit_broken"
-        db.add(
-            TaskEvent(
-                task_id=task.id,
-                event_type="action_result",
-                actor="client",
-                payload={
-                    "action": body.action,
-                    "status": task.status,
-                    "detail": detail_clean,
-                    "requested_at": body.requested_at or "",
-                },
-            )
+    detail = sanitize_text(body.detail or "")
+    task.status = body.status
+    db.add(TaskEvent(
+        task_id=task.id,
+        event_type="action_result",
+        actor="client",
+        payload={
+            "action": body.action,
+            "status": task.status,
+            "detail": detail,
+            "command_id": command["command_id"],
+            "requested_at": command["requested_at"],
+        },
+    ))
+    if body.action == "restart_lower_bs":
+        label = "无法降参" if task.status == "cannot_downscale" else "已接收"
+        enqueue_task_archive(
+            db, task, status_label=label, action_text=detail or label,
+            reason=f"客户端回执: {task.status}", diagnosis=_latest_diagnosis(db, task.id),
         )
-        db.commit()
-        return {"task_id": task.id, "status": task.status}
-
-    if body.status in ("action_received", "ignored", "cannot_downscale"):
-        new_status = body.status
-    elif body.action == "ignore":
-        new_status = "ignored"
-    else:
-        new_status = "action_received"
-
-    task.status = new_status
-    db.add(
-        TaskEvent(
-            task_id=task.id,
-            event_type="action_result",
-            actor="client",
-            payload={
-                "action": body.action,
-                "status": new_status,
-                "detail": detail_clean,
-                "requested_at": body.requested_at or "",
-            },
-        )
-    )
     db.commit()
-
-    diagnosis = _latest_diagnosis(db, task.id)
-    hang_task = (task.summary or "").startswith("[PROCESS_HANG]")
-
-    if new_status == "ignored":
-        if hang_task:
-            status_label = "假死终止"
-            action_text = "假死终止-人工已阅"
-        else:
-            status_label = "已忽略"
-            action_text = "已忽略"
-    elif new_status == "cannot_downscale":
-        status_label = "无法降参"
-        action_text = (
-            f"无法降参（{detail_clean}）" if detail_clean else "无法降参-需人工介入"
-        )
-    elif body.action == "restart_lower_bs":
-        status_label = "已处置"
-        match = re.search(r"(\d+)\s*->\s*(\d+)", detail_clean)
-        if match:
-            action_text = f"降参重启({match.group(1)}->{match.group(2)})"
-        else:
-            action_text = f"降参重启（{detail_clean}）" if detail_clean else "降参重启"
-    else:
-        status_label = "已处置"
-        action_text = f"{body.action} -> {new_status}"
-        if detail_clean:
-            action_text += f"（{detail_clean}）"
-
-    reason = f"处置结果: {new_status}"
-    if detail_clean:
-        reason += f" | {detail_clean}"
-    sync_task_to_bitable(
-        db,
-        task,
-        status_label=status_label,
-        action_text=action_text,
-        reason=reason,
-        diagnosis=diagnosis,
-    )
-    return {"task_id": task.id, "status": new_status}
+    if (body.action == "restart_lower_bs" and task.status == "action_received"
+            and latest_payload(db, task.id, "task_started").get("monitor_protocol") == 1):
+        run_monitor.notify(current_user, task, "action_received")
+    return {"task_id": task.id, "status": task.status}

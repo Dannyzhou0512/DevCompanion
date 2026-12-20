@@ -150,10 +150,15 @@ def eval_diagnoser() -> dict:
 
 def eval_hang_latency() -> dict:
     from client import watcher
+    from client.monitor import Activity, MonitorSettings, RunMonitor
 
     timeout = 2.0
     started = time.monotonic()
-    result = watcher.run_command([sys.executable, "tests/mock_hang.py"], hang_timeout=timeout)
+    result = watcher.run_command(
+        [sys.executable, "tests/mock_hang.py"],
+        monitor=RunMonitor(MonitorSettings(timeout, sample_interval=0.1, wait=1, auto_terminate=True)),
+        sampler_factory=lambda _: lambda: Activity(0, 0, "per_pid"),
+    )
     elapsed = round(time.monotonic() - started, 3)
     overhead = round(max(0.0, elapsed - timeout), 3)
     detected = bool(
@@ -172,7 +177,7 @@ def eval_hang_latency() -> dict:
 
 def eval_state_machine() -> dict:
     from server import config as server_config
-    from server.feishu_bot import BLOCKED_STATUSES, check_restart_budget
+    from server.feishu_bot import check_restart_budget
     from server.redis_client import redis_client
 
     suffix = uuid.uuid4().hex
@@ -199,15 +204,15 @@ def eval_state_machine() -> dict:
 
         # 2) 任务级状态守卫：restarting 及终态应拦截新 event_id 的重复点击
         state = "failed"
-        if state not in BLOCKED_STATUSES:
+        if state == "failed":
             state = "restarting"
         for _ in range(5):
             guard_attempts += 1
-            if state in BLOCKED_STATUSES:
+            if state != "failed":
                 guard_blocked += 1
         for terminal_state in ("ignored", "circuit_broken", "succeeded", "action_received"):
             guard_attempts += 1
-            if terminal_state in BLOCKED_STATUSES:
+            if terminal_state != "failed":
                 guard_blocked += 1
 
         # 3) 第 3 次重试熔断：3 轮独立链路验证

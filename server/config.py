@@ -43,6 +43,8 @@ DATABASE_URL = (
     f"@{POSTGRES_HOST}:{POSTGRES_PORT}/{quote_plus(POSTGRES_DB)}"
 )
 
+BITABLE_EXPERIMENT_COLUMNS = os.getenv("BITABLE_EXPERIMENT_COLUMNS", "").strip().lower() in {"1", "true"}
+
 # Redis
 REDIS_HOST = os.getenv("REDIS_HOST", "127.0.0.1")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))

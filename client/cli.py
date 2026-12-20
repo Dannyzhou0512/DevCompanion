@@ -2,6 +2,8 @@
 """轻量 CLI 客户端入口：python -m client.cli run [--hang-timeout 秒] -- <子命令及参数>"""
 
 import os
+import math
+import shlex
 import subprocess
 import sys
 import threading
@@ -10,6 +12,8 @@ import time
 import httpx
 
 from . import watcher
+from .monitor import MonitorSettings, RunMonitor, positive
+from .metrics import extract_hyperparameters
 from .config import ClientConfig, load_config
 from .sanitizer import (
     sanitize_args_with_count,
@@ -33,8 +37,8 @@ def _print_error(prefix: str, resp: httpx.Response) -> None:
     try:
         detail = resp.json().get("detail", "")
     except Exception:  # noqa: BLE001
-        detail = resp.text[:200]
-    print(f"[client] {prefix}（HTTP {resp.status_code}）：{detail}", flush=True)
+        detail = resp.text
+    print(f"[client] {prefix}（HTTP {resp.status_code}）：{sanitize_text(str(detail))[:200]}", flush=True)
 
 
 def _derive_task_name(cmd: list[str]) -> str:
@@ -116,20 +120,20 @@ def rewrite_batch_size(
     return new_cmd, old_value, new_value
 
 
-def _parse_timeout_value(raw: str) -> float:
-    value = float(raw)
-    if value <= 0:
-        raise ValueError("hang-timeout 必须大于 0")
+def _parse_timeout_value(raw: str, option: str = 'hang-timeout') -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{option} 必须是大于 0 的有限数字")
     return value
 
 
-def _parse_run_args(args: list[str]) -> tuple[float, list[str]]:
-    env_raw = os.getenv("DC_HANG_TIMEOUT", str(DEFAULT_HANG_TIMEOUT))
-    try:
-        hang_timeout = _parse_timeout_value(env_raw)
-    except (TypeError, ValueError):
-        hang_timeout = DEFAULT_HANG_TIMEOUT
+def _parse_run_args(args: list[str]) -> tuple[float | None, float | None, list[str]]:
+    hang_timeout = None
 
+    health_window = None
     cmd: list[str] = []
     index = 0
     while index < len(args):
@@ -137,6 +141,18 @@ def _parse_run_args(args: list[str]) -> tuple[float, list[str]]:
         if item == "--":
             cmd = args[index + 1:]
             break
+        if item == "--health-window" or item.startswith("--health-window="):
+            option, separator, raw = item.partition("=")
+            if not separator:
+                index += 1
+                if index >= len(args):
+                    raise ValueError(f"{option} 缺少参数")
+                raw = args[index]
+            health_window = _parse_timeout_value(raw, option)
+            if health_window > 3600:
+                raise ValueError("--health-window 必须小于或等于 3600 秒")
+            index += 1
+            continue
         if item == "--hang-timeout":
             if index + 1 >= len(args):
                 raise ValueError("--hang-timeout 缺少参数")
@@ -149,7 +165,7 @@ def _parse_run_args(args: list[str]) -> tuple[float, list[str]]:
             continue
         cmd = args[index:]
         break
-    return hang_timeout, cmd
+    return hang_timeout, health_window, cmd
 
 
 def _start_heartbeat(cfg: ClientConfig, agent_id: str) -> threading.Thread:
@@ -176,8 +192,10 @@ def _report_action_result(
     action: str,
     status: str,
     detail: str,
-    requested_at: str | None = None,
-) -> None:
+    requested_at: str | None,
+    command_id: str,
+    *, timeout=None,
+) -> bool:
     safe_detail, count = sanitize_text_with_count(detail)
     if count > 0:
         print(f"[client] 本地脱敏：处置说明中已替换 {count} 处敏感信息", flush=True)
@@ -186,25 +204,30 @@ def _report_action_result(
         "status": status,
         "detail": safe_detail,
         "requested_at": requested_at or "",
+        "command_id": command_id,
     }
     try:
         resp = http.post(
             f"{cfg.server_url}/api/v1/tasks/{task_id}/action_result",
             headers=_headers(cfg),
             json=payload,
+            **({"timeout": timeout} if timeout else {}),
         )
         if resp.status_code >= 400:
             _print_error("上报处置结果失败", resp)
-            return
+            return False
         print(f"[client] 处置结果已上报：{resp.json().get('status')}", flush=True)
+        return True
     except Exception as exc:  # noqa: BLE001
         print(f"[client] 上报处置结果异常：{type(exc).__name__}", flush=True)
+        return False
 
 
 def _wait_for_command(
     http: httpx.Client,
     cfg: ClientConfig,
     agent_id: str,
+    task_id: str,
 ) -> dict | None:
     deadline = time.monotonic() + POLL_TIMEOUT_SEC
     headers = _headers(cfg)
@@ -214,6 +237,7 @@ def _wait_for_command(
             resp = http.get(
                 f"{cfg.server_url}/api/v1/agents/{agent_id}/commands",
                 headers=headers,
+                params={"task_id": task_id},
             )
             if resp.status_code >= 400:
                 _print_error("拉取指令失败", resp)
@@ -226,9 +250,95 @@ def _wait_for_command(
             continue
 
         if command:
+            if not isinstance(command, dict) or command.get("task_id") != task_id:
+                print("[client] 已丢弃不匹配当前任务的指令", flush=True)
+                continue
+            expires = command.get("expires_at")
+            if (type(expires) not in (int, float) or not time.time() < expires < math.inf):
+                print("[client] 已丢弃过期或无效的指令", flush=True)
+                continue
+            command_id = command.get("command_id")
+            if not isinstance(command_id, str) or not command_id:
+                print("[client] 已丢弃缺少有效标识的指令", flush=True)
+                continue
+            if command.get("action") not in ("restart_lower_bs", "ignore", "abort"):
+                print("[client] 已丢弃未知指令", flush=True)
+                time.sleep(POLL_INTERVAL_SEC)
+                continue
             return command
         time.sleep(POLL_INTERVAL_SEC)
     return None
+
+
+def _run_monitor(http, cfg, agent_id, task_id, settings, *, restarted, negotiated):
+    def emit(event, **fields):
+        try:
+            response = http.post(
+                f"{cfg.server_url}/api/v1/tasks/{task_id}/monitor",
+                headers=_headers(cfg), json={"event": event, **fields}, timeout=4,
+            )
+            if response.is_success:
+                status = response.json().get("notify_status")
+                if status in ("user_not_bound", "send_failed"):
+                    print(f"[client] 飞书监控通知未送达：{status}", flush=True)
+                return True
+        except (httpx.HTTPError, ValueError):
+            pass
+        print(f"[client] 监控事件暂未送达：{event}", flush=True)
+        return False
+
+    pending_receipt = None
+
+    def fetch_command(incident_id):
+        try:
+            response = http.get(
+                f"{cfg.server_url}/api/v1/agents/{agent_id}/commands", headers=_headers(cfg),
+                params={"task_id": task_id, "incident_id": incident_id}, timeout=2,
+            )
+            if not response.is_success:
+                return None
+            command = response.json().get("command")
+        except (httpx.HTTPError, ValueError):
+            return None
+        if not command:
+            return None
+        if (
+            not isinstance(command, dict) or command.get("task_id") != task_id
+            or command.get("incident_id") != incident_id
+            or command.get("action") not in ("continue_wait", "force_restart", "abort")
+            or not isinstance(command.get("command_id"), str) or not command["command_id"]
+            or type(command.get("expires_at")) not in (int, float)
+            or not time.time() < command["expires_at"] < math.inf
+        ):
+            print("[client] 已丢弃无效、过期或不匹配当前任务的监控指令", flush=True)
+            return None
+        return command
+
+    def poll(incident_id):
+        nonlocal pending_receipt
+        command = pending_receipt
+        if (not command or command["incident_id"] != incident_id
+                or time.time() >= command["expires_at"]):
+            command = fetch_command(incident_id)
+        pending_receipt = command
+        if not command:
+            return None
+        statuses = {"continue_wait": "waiting", "force_restart": "action_received", "abort": "circuit_broken"}
+        action = command["action"]
+        acknowledged = _report_action_result(
+            http, cfg, task_id, action, statuses[action], "",
+            command.get("requested_at"), command["command_id"], timeout=2,
+        )
+        if acknowledged:
+            pending_receipt = None
+            if time.time() < command["expires_at"]:
+                return command
+        return None
+
+    return RunMonitor(
+        settings, restarted=restarted,
+        emit=emit if negotiated else None, poll=poll if negotiated else None,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -238,8 +348,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.reconfigure(errors="replace")
 
     args = list(sys.argv[1:] if argv is None else argv)
-    usage = "用法：python -m client.cli run [--hang-timeout 秒] -- <子命令及参数>"
-    if not args or args[0] in ("-h", "--help"):
+    usage = "用法：dc run [--hang-timeout 秒] [--health-window 秒] -- <子命令及参数>"
+    if not args or args[0] in ("-h", "--help") or args[:2] in (["run", "-h"], ["run", "--help"]):
         print(usage, flush=True)
         return 0
     if args[0] != "run":
@@ -247,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        hang_timeout, cmd = _parse_run_args(args[1:])
+        hang_timeout, health_window, cmd = _parse_run_args(args[1:])
     except ValueError as exc:
         print(f"[client] 参数错误：{exc}\n{usage}", flush=True)
         return 2
@@ -256,6 +366,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cfg = load_config()
+    if health_window is None:
+        health_window = positive(os.getenv("DC_HEALTH_WINDOW"), 60)
+    if hang_timeout is None:
+        hang_timeout = positive(os.getenv("DC_HANG_TIMEOUT"), DEFAULT_HANG_TIMEOUT, math.inf)
+    settings = MonitorSettings.from_env(hang_timeout, health_window)
     headers = _headers(cfg)
 
     with httpx.Client(timeout=15.0) as http:
@@ -286,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
         parent_task_id: str | None = None
 
         while True:
-            args_clean, args_count = sanitize_args_with_count(" ".join(current_cmd[1:]))
+            args_clean, args_count = sanitize_args_with_count(current_cmd[1:])
             command_clean, cmd_count = sanitize_text_with_count(current_cmd[0])
             if args_count + cmd_count > 0:
                 print(
@@ -298,11 +413,14 @@ def main(argv: list[str] | None = None) -> int:
                 "agent_id": agent_id,
                 "task_name": sanitize_text(_derive_task_name(current_cmd)),
                 "command": command_clean,
-                "args": args_clean,
+                "args": shlex.join(args_clean),
+                "argv": args_clean,
                 "git_commit": git_commit,
                 "retry_count": retry_count,
                 "root_task_id": root_task_id,
                 "parent_task_id": parent_task_id,
+                "monitor_protocol": 1,
+                "health_window_sec": health_window,
             }
             try:
                 resp = http.post(
@@ -330,12 +448,20 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             try:
-                result = watcher.run_command(current_cmd, hang_timeout=hang_timeout)
+                negotiated = start_data.get("monitor_protocol") == 1
+                monitor = _run_monitor(
+                    http, cfg, agent_id, task_id, settings,
+                    restarted=parent_task_id is not None, negotiated=negotiated,
+                )
+                result = watcher.run_command(current_cmd, hang_timeout=hang_timeout, monitor=monitor)
             except KeyboardInterrupt:
                 print("[client] 已被用户中断。", flush=True)
                 return 130
 
-            if result.get("timed_out"):
+            cleanup_failed = result.get("cleanup_failed", False)
+            if cleanup_failed:
+                print("[client] 进程树清理未确认，已停止自动重跑，请人工检查", flush=True)
+            elif result.get("timed_out"):
                 print(
                     f"[client] 检测到假死（日志静默超过 {hang_timeout:g} 秒），已终止进程树",
                     flush=True,
@@ -357,6 +483,21 @@ def main(argv: list[str] | None = None) -> int:
                 "retry_count": retry_count,
                 "root_task_id": root_task_id,
             }
+            disposition = result.get("monitor_action") or {}
+            recovery = result.get("recovery_result")
+            fast_crash = recovery == "fast_crash"
+            if negotiated and recovery:
+                finish_payload["recovery_result"] = recovery
+            if negotiated and disposition:
+                finish_payload["monitor_command_id"] = disposition["command_id"]
+            if negotiated and cleanup_failed:
+                finish_payload["monitor_cleanup_failed"] = True
+            for key in ("final_metrics", "best_metrics"):
+                if result.get(key):
+                    finish_payload[key] = result[key]
+            hyperparameters = extract_hyperparameters(args_clean)
+            if hyperparameters:
+                finish_payload["hyperparameters"] = hyperparameters
             try:
                 resp = http.post(
                     f"{cfg.server_url}/api/v1/tasks/{task_id}/finish",
@@ -365,10 +506,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except Exception as exc:  # noqa: BLE001
                 print(f"[client] 上报任务结束失败：{type(exc).__name__}", flush=True)
-                return 1
+                return CIRCUIT_BROKEN_EXIT_CODE if fast_crash else 1
             if resp.status_code >= 400:
                 _print_error("上报任务结束失败", resp)
-                return 1
+                return CIRCUIT_BROKEN_EXIT_CODE if fast_crash else 1
 
             try:
                 finish_data = resp.json()
@@ -381,6 +522,18 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
+            if fast_crash or (finish_data.get("status") == "circuit_broken"
+                              and not finish_data.get("awaiting_command")):
+                return CIRCUIT_BROKEN_EXIT_CODE
+            if cleanup_failed:
+                return 1
+            if disposition.get("action") == "force_restart":
+                if finish_data.get("status") != "restarting":
+                    return 1
+                parent_task_id = task_id
+                retry_count = finish_data["retry_count"]
+                continue
+
             if not finish_data.get("awaiting_command"):
                 exit_code = result["exit_code"]
                 if exit_code == 0:
@@ -392,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
             try:
-                command = _wait_for_command(http, cfg, agent_id)
+                command = _wait_for_command(http, cfg, agent_id, task_id)
             except KeyboardInterrupt:
                 print("[client] 已中断指令轮询。", flush=True)
                 return 0
@@ -401,21 +554,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("[client] 等待手机指令超时，退出。", flush=True)
                 return 0
 
-            while True:
-                action = command.get("action")
-                if action in ("restart_lower_bs", "ignore", "abort"):
-                    break
-                print(f"[client] 收到未知指令：{action}", flush=True)
-                try:
-                    command = _wait_for_command(http, cfg, agent_id)
-                except KeyboardInterrupt:
-                    print("[client] 已中断指令轮询。", flush=True)
-                    return 0
-                if command is None:
-                    print("[client] 等待手机指令超时，退出。", flush=True)
-                    return 0
-
-            cmd_task_id = command.get("task_id") or task_id
+            action = command["action"]
+            cmd_task_id = task_id
             requested_at = command.get("requested_at")
 
             if action == "ignore":
@@ -428,6 +568,7 @@ def main(argv: list[str] | None = None) -> int:
                     "ignored",
                     "用户选择忽略任务",
                     requested_at,
+                    command["command_id"],
                 )
                 return 0
 
@@ -441,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
                     "circuit_broken",
                     "服务端熔断，客户端终止等待",
                     requested_at,
+                    command["command_id"],
                 )
                 return CIRCUIT_BROKEN_EXIT_CODE
 
@@ -460,11 +602,12 @@ def main(argv: list[str] | None = None) -> int:
                     "cannot_downscale",
                     "无 --batch-size 或 batch-size 已为 1",
                     requested_at,
+                    command["command_id"],
                 )
                 return 1
 
-            print(f"[client] 降参重启：batch-size {old_bs} -> {new_bs}", flush=True)
-            _report_action_result(
+            print(f"[client] 已收到降参重跑指令：batch-size {old_bs} -> {new_bs}", flush=True)
+            if not _report_action_result(
                 http,
                 cfg,
                 cmd_task_id,
@@ -472,7 +615,9 @@ def main(argv: list[str] | None = None) -> int:
                 "action_received",
                 f"batch-size {old_bs} -> {new_bs}",
                 requested_at,
-            )
+                command["command_id"],
+            ):
+                return 1
 
             parent_task_id = task_id
             current_cmd = new_cmd

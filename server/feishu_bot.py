@@ -6,7 +6,6 @@ import html
 import json
 import logging
 import re
-import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -26,15 +25,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from server import config as server_config
-from server.bitable_sync import sync_task_to_bitable
+from redis.exceptions import RedisError
+from server.bitable_sync import enqueue_task_archive
+from server.task_state import active_incident, root_for_task, task_command
 from server.db import SessionLocal
 from server.models import Agent, Task, TaskEvent, User
 from server.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
 
-ACTIONS = ("restart_lower_bs", "ignore")
-BLOCKED_STATUSES = {"ignored", "circuit_broken", "succeeded", "action_received", "restarting"}
+HANG_ACTIONS = ("continue_wait", "force_restart")
+ACTIONS = ("restart_lower_bs", "ignore", *HANG_ACTIONS)
+COMMAND_TTL_SEC = 600
 MAX_TAIL_LOG_CHARS = 1200
 
 _BATCH_SIZE_EQ_RE = re.compile(r"--batch-size=(\d+)")
@@ -363,6 +365,98 @@ def _build_processed_card(
     }
 
 
+def build_success_card(task: Task, duration_sec: float | None, experiment: dict) -> dict:
+    """Render the experiment summary as plain text, including literal angle brackets."""
+    duration = f"{duration_sec:.1f} s" if duration_sec is not None else "未知"
+    lines = [
+        f"任务 {task.task_name or task.id}",
+        f"任务 ID {task.id}",
+        f"运行耗时 {duration}",
+        f"Git {(task.git_commit or 'unknown')[:12]}",
+    ]
+    for key, label in (
+        ("hyperparameters", "关键超参"),
+        ("best_metrics", "最佳指标"),
+        ("final_metrics", "最终指标"),
+    ):
+        values = experiment.get(key, {})
+        if values:
+            lines.append(f"{label} " + " · ".join(f"{name}={value}" for name, value in values.items()))
+    if not (experiment.get("best_metrics") or experiment.get("final_metrics")):
+        lines.append("任务已成功完成，日志中未识别到训练指标。")
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": "green", "title": {"tag": "plain_text", "content": "实验成功喜报"}},
+        "elements": [{"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(lines)}}],
+    }
+
+
+def send_success_card(open_id: str, task: Task, duration_sec: float | None, experiment: dict) -> bool:
+    try:
+        card = build_success_card(task, duration_sec, experiment)
+        return _send_interactive_card(open_id, card)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Success card delivery failed: %s", type(exc).__name__)
+        return False
+
+
+def _send_interactive_card(open_id: str, card: dict) -> bool:
+    request = (
+        CreateMessageRequest.builder()
+        .receive_id_type("open_id")
+        .request_body(
+            CreateMessageRequestBody.builder()
+            .receive_id(open_id)
+            .msg_type("interactive")
+            .content(json.dumps(card, ensure_ascii=False))
+            .build()
+        )
+        .build()
+    )
+    response = _build_client().im.v1.message.create(request)
+    if not response.success():
+        logger.warning("Feishu card delivery failed code=%s", response.code)
+        return False
+    return True
+
+
+_MONITOR_MESSAGES = {
+    "suspected": ("疑似假死", "任务持续静默且活跃度低，进程仍在运行。", "orange"),
+    "action_received": ("指令已收到", "客户端已确认重启指令，正在准备启动重跑进程。", "blue"),
+    "process_started": ("重跑进程已启动", "正在观察日志或进程活跃度。", "blue"),
+    "recovered": ("恢复成功", "任务通过健康观察或已正常完成。", "green"),
+    "recovery_stalled": ("恢复未进展", "观察窗内无日志或可确认的活动，已转人工。", "orange"),
+    "fast_crash": ("快速连崩熔断", "重跑进程在健康窗内再次崩溃，已停止自动重试。", "red"),
+    "cleanup_failed": ("进程树清理未确认", "已停止自动重跑，请人工检查残余子进程。", "red"),
+    "budget_exhausted": ("累计重试预算熔断", "进程已停止，需人工排查。", "red"),
+}
+
+
+def send_monitor_card(open_id: str, task: Task, event: str, incident=None) -> bool:
+    title, message, color = _MONITOR_MESSAGES[event]
+    elements = [{
+        "tag": "div", "text": {"tag": "plain_text",
+                               "content": f"{task.task_name or '任务'} ({task.id})\n{message}"},
+    }]
+    if incident:
+        elements.append({"tag": "action", "actions": [
+            {
+                "tag": "button", "text": {"tag": "plain_text", "content": label},
+                "type": style, "value": {
+                    "action": action, "task_id": task.id, "agent_id": task.agent_id,
+                    "incident_id": incident["incident_id"],
+                },
+            }
+            for action, label, style in (
+                ("continue_wait", "继续等待", "default"), ("force_restart", "强行重启", "danger")
+            )
+        ]})
+    return _send_interactive_card(open_id, {
+        "header": {"template": color, "title": {"tag": "plain_text", "content": title}},
+        "elements": elements,
+    })
+
+
 def send_failure_card(
     open_id: str,
     task: Task,
@@ -382,30 +476,7 @@ def send_failure_card(
             retry_count=retry_count,
             max_retries=max_retries,
         )
-        content = json.dumps(card, ensure_ascii=False)
-        client = _build_client()
-        request = (
-            CreateMessageRequest.builder()
-            .receive_id_type("open_id")
-            .request_body(
-                CreateMessageRequestBody.builder()
-                .receive_id(open_id)
-                .msg_type("interactive")
-                .content(content)
-                .build()
-            )
-            .build()
-        )
-        response = client.im.v1.message.create(request)
-        if not response.success():
-            logger.warning(
-                "发送失败卡片失败 code=%s msg=%s log_id=%s",
-                response.code,
-                response.msg,
-                response.get_log_id(),
-            )
-            return False
-        return True
+        return _send_interactive_card(open_id, card)
     except Exception as exc:  # noqa: BLE001
         logger.warning("发送失败卡片异常: %s", type(exc).__name__)
         return False
@@ -541,51 +612,6 @@ def _latest_diagnosis(db: Session, task_id: str) -> dict[str, Any] | None:
     return None
 
 
-def _resolve_chain_key(db: Session, task: Task) -> str:
-    event = db.scalar(
-        select(TaskEvent)
-        .where(
-            TaskEvent.task_id == task.id,
-            TaskEvent.event_type == "task_started",
-        )
-        .order_by(TaskEvent.id.desc())
-        .limit(1)
-    )
-    if event and isinstance(event.payload, dict):
-        root_task_id = event.payload.get("root_task_id")
-        if root_task_id:
-            return str(root_task_id)
-    return task.id
-
-
-def _archive_task_async(
-    task_id: str,
-    action_text: str,
-    status_label: str,
-    diagnosis: dict[str, Any] | None = None,
-) -> None:
-    def worker() -> None:
-        db = SessionLocal()
-        try:
-            task = db.get(Task, task_id)
-            if task is not None:
-                diag = diagnosis if diagnosis is not None else _latest_diagnosis(db, task_id)
-                sync_task_to_bitable(
-                    db,
-                    task,
-                    action_text=action_text,
-                    status_label=status_label,
-                    reason=task.summary or None,
-                    diagnosis=diag,
-                )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("异步归档任务失败 task=%s err=%s", task_id, type(exc).__name__)
-        finally:
-            db.close()
-
-    threading.Thread(target=worker, daemon=True, name=f"archive-{task_id[:8]}").start()
-
-
 def check_restart_budget(chain_key: str, max_retries: int | None = None) -> tuple[bool, int]:
     """递增重试计数并判断是否仍在预算内：返回 (是否允许重启, 递增后的计数)。"""
     limit = server_config.MAX_AUTO_RETRIES if max_retries is None else max_retries
@@ -593,204 +619,151 @@ def check_restart_budget(chain_key: str, max_retries: int | None = None) -> tupl
     return count <= limit, count
 
 
+def _handle_hang_action(db, task, incident_id, action):
+    incident = active_incident(db, task)
+    if not incident or incident["incident_id"] != incident_id:
+        return _toast_response("任务已离开本次等待窗口", "warning")
+    if task_command(db, task.id).get("incident_id") == incident_id:
+        return _toast_response("本次告警已处理，请勿重复操作")
+    try:
+        root_for_task(db, task)
+    except ValueError:
+        return _toast_response("任务链校验失败", "error")
+    now = datetime.now(timezone.utc)
+    over_budget = action == "force_restart" and task.retry_count >= server_config.MAX_AUTO_RETRIES
+    command = {
+        "task_id": task.id,
+        "command_id": str(uuid.uuid4()),
+        "requested_at": now.isoformat(),
+        "expires_at": incident["expires_at"],
+        "incident_id": incident_id,
+        "action": "abort" if over_budget else action,
+    }
+    db.add(TaskEvent(
+        task_id=task.id, event_type="feishu_card_action", actor="feishu_user",
+        payload={"action": action, "command": command},
+    ))
+    db.commit()
+    try:
+        redis_client.push_command(task.agent_id, command)
+    except RedisError:
+        logger.warning("Redis monitor command dispatch failed; command remains in task events")
+    return _toast_response(
+        "累计重试预算已用完，已请求客户端中止" if over_budget else "已发出指令，等待客户端回执"
+    )
+
+
 def _handle_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerResponse:
-    header = event.header
     payload = event.event
-    event_id = getattr(header, "event_id", None) or getattr(event, "token", None) or uuid.uuid4().hex
-
-    if not redis_client.try_mark_event_processed(event_id):
-        return _toast_response("已处理，请勿重复点击")
-
     operator = payload.operator if payload else None
-    open_id = getattr(operator, "open_id", None) if operator else None
+    open_id = getattr(operator, "open_id", None)
     action_obj = payload.action if payload else None
-    value = (action_obj.value if action_obj else None) or {}
-    if not isinstance(value, dict):
-        value = {}
+    value = action_obj.value if action_obj else None
+    if not isinstance(value, dict) or not isinstance(value.get("action"), str) or value["action"] not in ACTIONS:
+        return _toast_response("无法识别该卡片操作", "warning")
+    task_id = value.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return _toast_response("缺少任务编号", "error")
 
-    task_id = str(value.get("task_id") or "")
-    action = str(value.get("action") or "")
-    payload_agent_id = str(value.get("agent_id") or "")
-
-    if action not in ACTIONS:
-        return _toast_response("未知操作，已忽略", "warning")
-    if not task_id:
-        return _toast_response("任务信息缺失", "error")
-
-    archive_args: tuple[str, str, str, dict[str, Any] | None] | None = None
-    toast_text = ""
-    toast_type = "info"
-    response_card: dict[str, Any] | None = None
-
+    action = value["action"]
     with SessionLocal() as db:
-        # 行锁串行化同一任务的并发点击，避免新 event_id 绕过幂等造成重复推送
         task = db.get(Task, task_id, with_for_update=True)
         if task is None:
-            return _toast_response("任务不存在或已失效", "error")
-
+            return _toast_response("任务不存在或已删除", "error")
         user = db.get(User, task.user_id)
-        if user is None or not user.feishu_open_id or user.feishu_open_id != open_id:
-            return _toast_response("无权操作他人任务", "error")
-
-        if payload_agent_id and payload_agent_id != task.agent_id:
-            return _toast_response("任务信息不匹配，已拒绝操作", "error")
-
-        if task.status in BLOCKED_STATUSES:
+        if user is None or not user.is_active or not open_id or user.feishu_open_id != open_id:
+            return _toast_response("用户未绑定或已停用", "error")
+        if value.get("agent_id") and value["agent_id"] != task.agent_id:
+            return _toast_response("卡片与任务所属 Agent 不匹配", "error")
+        if action in HANG_ACTIONS:
+            return _handle_hang_action(db, task, value.get("incident_id"), action)
+        if task.status != "failed":
             return _toast_response("该任务已处理，请勿重复操作")
+        if (task.summary or "").startswith(("恢复未进展", "进程树清理未确认")):
+            return _toast_response("该任务已转人工，请勿重复操作")
 
-        chain_key = _resolve_chain_key(db, task)
+        try:
+            chain_key = root_for_task(db, task)
+        except ValueError:
+            return _toast_response("任务链校验失败", "error")
         diagnosis = _latest_diagnosis(db, task.id)
         agent = db.get(Agent, task.agent_id)
-        requested_at = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(timezone.utc)
+        command = {
+            "task_id": task.id,
+            "command_id": str(uuid.uuid4()),
+            "requested_at": now.isoformat(),
+            "expires_at": now.timestamp() + COMMAND_TTL_SEC,
+            "action": action,
+        }
         limit = server_config.MAX_AUTO_RETRIES
+        new_count = None
+        target = None
+        event_type = "feishu_card_action"
+        toast_type = "info"
 
         if action == "ignore":
-            hang_task = (task.summary or "").startswith("[PROCESS_HANG]")
             task.status = "ignored"
-            # 立即通知客户端停止等待并上报 action_result 后退出
-            redis_client.push_command(
-                task.agent_id,
-                {
-                    "task_id": task.id,
-                    "action": "ignore",
-                    "requested_at": requested_at,
-                },
+            mode = "ignore"
+            toast = "已忽略本次告警"
+            is_hang = (task.summary or "").startswith("[PROCESS_HANG]")
+            enqueue_task_archive(
+                db, task, status_label="假死终止" if is_hang else "已忽略",
+                action_text="用户忽略假死告警" if is_hang else "用户忽略告警",
+                diagnosis=diagnosis,
             )
-            db.add(
-                TaskEvent(
-                    task_id=task.id,
-                    event_type="feishu_card_action",
-                    actor="feishu_user",
-                    payload={
-                        "action": action,
-                        "operator_open_id": open_id,
-                        "requested_at": requested_at,
-                    },
-                )
-            )
-            db.commit()
-            response_card = _build_processed_card(
-                task,
-                user,
-                agent,
-                diagnosis,
-                mode="ignore",
-                retry_count=task.retry_count,
-                max_retries=limit,
-            )
-            if hang_task:
-                archive_args = (
-                    task.id,
-                    "已忽略（假死任务人工已阅）",
-                    "假死终止",
-                    diagnosis,
-                )
-            else:
-                archive_args = (
-                    task.id,
-                    "已忽略（飞书指令）",
-                    "已忽略",
-                    diagnosis,
-                )
-            toast_text = "已忽略该任务"
         else:
-            target_batch_size = _infer_target_batch_size(task.args or "", value.get("target_batch_size"))
-            if target_batch_size is None:
-                return _toast_response("未检测到可降低的 --batch-size，无法自动降参，请人工排查", "warning")
+            current = _parse_batch_size(task.args or "")
+            target = _infer_target_batch_size(task.args or "", value.get("target_batch_size"))
+            if current is None or current <= 1 or target is None:
+                return _toast_response("当前参数缺少有效的 --batch-size，无法自动降参重跑", "warning")
+            if target >= current:
+                target = max(1, current // 2)
 
-            allowed, new_count = check_restart_budget(chain_key, limit)
-            if not allowed:
+            new_count = task.retry_count + 1
+            if new_count > limit:
                 task.status = "circuit_broken"
-                # 熔断后主动通知客户端终止等待并退出
-                redis_client.push_command(
-                    task.agent_id,
-                    {
-                        "task_id": task.id,
-                        "action": "abort",
-                        "reason": "circuit_broken",
-                        "requested_at": requested_at,
-                    },
-                )
-                db.add(
-                    TaskEvent(
-                        task_id=task.id,
-                        event_type="circuit_breaker_triggered",
-                        actor="feishu_user",
-                        payload={
-                            "action": action,
-                            "retry_count": new_count,
-                            "max_retries": limit,
-                            "operator_open_id": open_id,
-                            "requested_at": requested_at,
-                        },
-                    )
-                )
-                db.commit()
-                response_card = _build_processed_card(
-                    task,
-                    user,
-                    agent,
-                    diagnosis,
-                    mode="circuit",
-                    retry_count=task.retry_count,
-                    max_retries=limit,
-                    target_batch_size=target_batch_size,
-                    new_count=new_count,
-                )
-                archive_args = (
-                    task.id,
-                    "已熔断-人工介入",
-                    "已熔断",
-                    diagnosis,
-                )
-                toast_text = f"已达最大自动重试次数（{limit}次），已触发熔断请人工排查"
+                event_type = "circuit_breaker_triggered"
+                command.update(action="abort", reason="circuit_broken")
+                mode = "circuit"
+                toast = f"已达到重试上限（{limit} 次），已发送中止指令"
                 toast_type = "warning"
+                enqueue_task_archive(
+                    db, task, status_label="已熔断", action_text="停止重试-转人工处理",
+                    diagnosis=diagnosis,
+                )
             else:
-                redis_client.push_command(
-                    task.agent_id,
-                    {
-                        "task_id": task.id,
-                        "action": "restart_lower_bs",
-                        "target_batch_size": target_batch_size,
-                        "retry_count": new_count,
-                        "requested_at": requested_at,
-                    },
-                )
-                db.add(
-                    TaskEvent(
-                        task_id=task.id,
-                        event_type="feishu_card_action",
-                        actor="feishu_user",
-                        payload={
-                            "action": action,
-                            "target_batch_size": target_batch_size,
-                            "retry_count": new_count,
-                            "max_retries": limit,
-                            "operator_open_id": open_id,
-                            "requested_at": requested_at,
-                        },
-                    )
-                )
                 task.status = "restarting"
                 task.retry_count = new_count
-                db.commit()
-                response_card = _build_processed_card(
-                    task,
-                    user,
-                    agent,
-                    diagnosis,
-                    mode="restart",
-                    retry_count=new_count,
-                    max_retries=limit,
-                    target_batch_size=target_batch_size,
-                    new_count=new_count,
-                )
-                toast_text = f"正在下发降参重启指令（BS -> {target_batch_size}，重试 {new_count}/{limit}）"
+                command.update(target_batch_size=target, retry_count=new_count)
+                mode = "restart"
+                toast = f"已下发降参重跑指令（BS -> {target}，第  {new_count}/{limit} 次）"
 
-    if archive_args is not None:
-        _archive_task_async(archive_args[0], archive_args[1], archive_args[2], archive_args[3])
-
-    return _toast_response(toast_text, toast_type, card_data=response_card)
+        db.add(TaskEvent(
+            task_id=task.id,
+            event_type=event_type,
+            actor="feishu_user",
+            payload={
+                "action": action,
+                "command": command,
+                "operator_open_id": open_id,
+                "requested_at": command["requested_at"],
+                "retry_count": new_count,
+                "max_retries": limit,
+            },
+        ))
+        db.commit()
+        try:
+            redis_client.push_command(task.agent_id, command)
+            if new_count is not None:
+                redis_client.set_retry_count(chain_key, new_count)
+        except RedisError:
+            logger.warning("Redis command dispatch failed; command remains in task events")
+        card = _build_processed_card(
+            task, user, agent, diagnosis, mode=mode, retry_count=task.retry_count,
+            max_retries=limit, target_batch_size=target, new_count=new_count,
+        )
+        return _toast_response(toast, toast_type, card_data=card)
 
 
 def handle_message_event(event: P2ImMessageReceiveV1) -> None:

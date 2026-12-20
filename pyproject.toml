@@ -28,10 +28,13 @@ Homepage = "https://github.com/Dannyzhou0512/DevCompanion"
 Repository = "https://github.com/Dannyzhou0512/DevCompanion"
 
 [project.scripts]
+dc = "devcompanion_client.cli:main"
 devcompanion = "devcompanion_client.cli:main"
 
 [tool.hatch.build.targets.sdist]
 only-include = ["client"]
+
+[tool.hatch.build.targets.sdist.hooks.custom]
 
 [tool.hatch.build.targets.wheel]
 only-include = ["client"]

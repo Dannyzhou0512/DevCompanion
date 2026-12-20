@@ -4,6 +4,7 @@
 import re
 import sys
 import uuid
+import time
 
 from sqlalchemy import inspect, select, text
 
@@ -93,10 +94,11 @@ def main() -> int:
         c.check("touch_agent_heartbeat 后 is_agent_alive 为 True", redis_client.is_agent_alive(agent_id))
 
         # 7. 指令队列
-        cmd = {"action": "restart_downscale", "run_id": task_id, "param": "--batch-size", "value": "32"}
+        cmd = {"action": "restart_lower_bs", "task_id": task_id, "command_id": uuid.uuid4().hex,
+               "expires_at": time.time() + 60, "target_batch_size": 32}
         redis_client.push_command(agent_id, cmd)
-        popped = redis_client.pop_command(agent_id)
-        again = redis_client.pop_command(agent_id)
+        popped = redis_client.pop_command(agent_id, task_id)
+        again = redis_client.pop_command(agent_id, task_id)
         c.check("push_command / pop_command 内容一致", popped == cmd, f"popped={popped}")
         c.check("队列为空后 pop_command 返回 None", again is None)
 
@@ -117,7 +119,7 @@ def main() -> int:
         try:
             redis_client.delete_event_key(event_id)
             redis_client.delete_heartbeat_key(agent_id)
-            redis_client.delete_command_queue(agent_id)
+            redis_client.delete_command_queue(agent_id, task_id)
             redis_client.reset_retry_count(task_id)
             c.check("清理本次测试临时 Redis key", True)
         except Exception as exc:  # noqa: BLE001

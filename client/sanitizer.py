@@ -65,7 +65,7 @@ _RULES: list[tuple[re.Pattern[str], Any]] = [
     # 带引号的键值赋值（JSON / YAML / Python 字典）
     (
         re.compile(
-            r"(?i)([\"']?" + _SENSITIVE_KEY + r"[\"']?\s*[:=]\s*)([\"'])(.*?)\2"
+            r"(?i)(?<![\w-])([\"']?" + _SENSITIVE_KEY + r"[\"']?\s*[:=]\s*)([\"'])(.*?)\2"
         ),
         lambda m: m.group(1) + m.group(2) + REDACTED + m.group(2),
     ),
@@ -139,14 +139,14 @@ def sanitize_args_with_count(args: list[str] | str) -> tuple[list[str] | str, in
             continue
 
         lowered = value.lower()
-        if lowered in SENSITIVE_FLAGS:
+        if lowered in SENSITIVE_FLAGS or re.fullmatch(r"--" + _SENSITIVE_KEY, lowered):
             result.append(value)
             redact_next = True
             continue
 
         if lowered.startswith("--") and "=" in value:
             flag, _, _ = value.partition("=")
-            if flag.lower() in SENSITIVE_FLAGS:
+            if flag.lower() in SENSITIVE_FLAGS or re.fullmatch(r"--" + _SENSITIVE_KEY, flag, re.I):
                 result.append(f"{flag}={REDACTED}")
                 total += 1
                 continue

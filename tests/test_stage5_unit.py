@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -120,15 +121,15 @@ def test_circuit_breaker_pushes_abort() -> None:
     session = _FakeSession(task, user, agent, diag)
 
     old_session_local = feishu_bot.SessionLocal
-    old_archive = feishu_bot._archive_task_async
+    old_archive = feishu_bot.enqueue_task_archive
     old_limit = server_config.MAX_AUTO_RETRIES
     archive_calls = []
     try:
         feishu_bot.SessionLocal = lambda: session
-        feishu_bot._archive_task_async = lambda *args, **kwargs: archive_calls.append(args)
+        feishu_bot.enqueue_task_archive = lambda *args, **kwargs: archive_calls.append(args)
         server_config.MAX_AUTO_RETRIES = 2
         redis_client.reset_retry_count(task_id)
-        redis_client.delete_command_queue(agent_id)
+        redis_client.delete_command_queue(agent_id, task_id)
         redis_client.delete_event_key(event_id)
         redis_client.incr_retry_count(task_id)
         redis_client.incr_retry_count(task_id)
@@ -145,7 +146,7 @@ def test_circuit_breaker_pushes_abort() -> None:
                 },
             )
         )
-        cmd = redis_client.pop_command(agent_id)
+        cmd = redis_client.pop_command(agent_id, task_id)
         check(
             "熔断时向客户端队列推送 abort(reason=circuit_broken)",
             isinstance(cmd, dict)
@@ -168,10 +169,10 @@ def test_circuit_breaker_pushes_abort() -> None:
         )
     finally:
         feishu_bot.SessionLocal = old_session_local
-        feishu_bot._archive_task_async = old_archive
+        feishu_bot.enqueue_task_archive = old_archive
         server_config.MAX_AUTO_RETRIES = old_limit
         redis_client.reset_retry_count(task_id)
-        redis_client.delete_command_queue(agent_id)
+        redis_client.delete_command_queue(agent_id, task_id)
         redis_client.delete_event_key(event_id)
 
 
@@ -209,13 +210,15 @@ class _FakeHttpClient:
             return _FakeResponse({"task_id": "task-test-1", "status": "circuit_broken"})
         return _FakeResponse({"detail": "unexpected"}, 500)
 
-    def get(self, url, headers=None):
+    def get(self, url, headers=None, params=None):
         self.calls.append(("GET", url, None))
         if url.endswith("/api/v1/agents/agent-test-1/commands"):
             return _FakeResponse(
                 {
                     "command": {
                         "task_id": "task-test-1",
+                        "command_id": "cmd-test",
+                        "expires_at": time.time() + 60,
                         "action": "abort",
                         "reason": "circuit_broken",
                         "requested_at": "2026-01-01T00:00:00+00:00",
@@ -244,7 +247,7 @@ def test_client_handles_abort_and_exits() -> None:
     try:
         cli.load_config = lambda: fake_cfg
         cli.httpx = SimpleNamespace(Client=lambda timeout=15.0: fake_http)
-        cli.watcher.run_command = lambda cmd, hang_timeout=None: {
+        cli.watcher.run_command = lambda cmd, hang_timeout=None, **kwargs: {
             "exit_code": 1,
             "duration_sec": 0.1,
             "tail_logs": "RuntimeError: CUDA out of memory",
@@ -284,8 +287,14 @@ class _FakeOutboxSession:
         self.commits = 0
         self.rollbacks = 0
 
-    def scalars(self, stmt):
-        return SimpleNamespace(all=lambda: list(self.rows))
+    def scalar(self, stmt):
+        params = stmt.compile().params
+        due = next(value for value in params.values() if isinstance(value, float))
+        max_attempts = params["attempts_1"]
+        return next((row for row in self.rows
+                     if row.status in ("pending", "failed")
+                     and row.attempts < max_attempts
+                     and row.fields_json.get("_dc_retry_at", 0) <= due), None)
 
     def commit(self):
         self.commits += 1
@@ -343,7 +352,7 @@ def test_outbox_worker_once_logic() -> None:
 
     db.rows = [row_fail]
     stats2 = outbox_worker.process_outbox_batch(
-        db, max_attempts=3, limit=10, sender=lambda fields: (False, "still failing")
+        db, max_attempts=3, limit=10, sender=lambda fields: (False, "still failing"), now=time.time() + 600
     )
     check(
         "Outbox 达到最大重试次数后停止补发并标记 failed（避免死循环）",
@@ -366,29 +375,26 @@ def test_outbox_worker_once_logic() -> None:
         sent_at=None,
     )
     db2 = _FakeOutboxSession([row_backoff])
-    retry_after: dict[int, float] = {}
     s1 = outbox_worker.process_outbox_batch(
         db2,
         max_attempts=5,
         sender=lambda fields: (False, "fail"),
-        retry_after=retry_after,
         now=100.0,
     )
     s2 = outbox_worker.process_outbox_batch(
         db2,
         max_attempts=5,
         sender=lambda fields: (True, None),
-        retry_after=retry_after,
         now=110.0,
     )
     check(
         "Outbox 失败退避：未到下次重试时间时跳过该记录",
         s1["failed"] == 1
-        and 103 in retry_after
-        and s2["skipped"] == 1
+        and row_backoff.fields_json["_dc_retry_at"] == 160
+        and s2["scanned"] == 0
         and s2["sent"] == 0
         and row_backoff.attempts == 2,
-        f"s1={s1}, s2={s2}, retry_after={retry_after}",
+        f"s1={s1}, s2={s2}, retry_at={row_backoff.fields_json.get('_dc_retry_at')}",
     )
 
 
