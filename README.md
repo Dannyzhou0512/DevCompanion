@@ -9,7 +9,7 @@ pip install -U devcompanion-client
 devcompanion run -- python train.py --batch-size 64
 ```
 
-[连接已有服务端](#快速开始) · [团队成员开户](#团队成员开户) · [首次部署](#服务端部署) · [系统架构](#系统架构)
+[连接已有服务端](#快速开始) · [首次部署](#服务端部署) · [团队成员开户](#团队成员开户) · [系统架构](#系统架构)
 
 > **一次夜间训练**<br>
 > CUDA 显存不足 → 飞书告警 → 点「降参重跑」 → 客户端降低 batch size 重试。<br>
@@ -26,7 +26,9 @@ devcompanion run -- python train.py --batch-size 64
 
 客户端需要 **Python 3.10+**。如果团队还没有网关，从[服务端部署](#服务端部署)开始。
 
-向管理员领取网关地址、本人专用的 API Token 和团队机器人入口。组员只需在运行训练的机器上安装客户端。用自己的飞书账号**私聊**机器人，发送 `bind <你的API Token>`（将占位符换成本人的 Token，不带尖括号），再发送 `ping`，确认回复中的账号名正确。训练机使用本人绑定时用的 Token。
+1. 向管理员领取网关地址、本人专用的 API Token 和团队机器人入口。
+2. 在飞书**私聊**机器人，发送 `bind <你的API Token>`（换成本人的 Token，去掉尖括号），再发送 `ping` 确认回复中的账号名。
+3. 在实际运行训练的机器上安装客户端，用同一个 Token 运行下面的测试命令。
 
 ```powershell
 python -m pip install -U devcompanion-client
@@ -182,7 +184,12 @@ Invoke-RestMethod -Uri 'https://devcompanion.example.org/health' -TimeoutSec 10
 
 ### 2. 给每位成员创建账号
 
-当前版本没有管理后台或通用开户命令。管理员可在**服务端的仓库根目录**、使用与网关相同的 Python 环境和数据库配置执行以下 PowerShell 命令。请先完成数据库初始化并确认当前环境指向团队实例。每次运行创建一位组员，重名时直接停止，已有账号及其 Token 保持原样。
+管理员用下面的 PowerShell 脚本为每位组员创建独立账号。执行前先完成数据库初始化，确认当前环境指向团队实例。脚本每次创建一人，重名时直接停止。
+
+<details>
+<summary>展开 PowerShell 开户命令</summary>
+
+在**服务端的仓库根目录**，使用与网关相同的 Python 环境和数据库配置。脚本只在创建成功时输出 Token，请在没有录屏或终端日志采集的私有终端执行。
 
 ```powershell
 $dcMemberUsername = Read-Host 'New member username'
@@ -213,7 +220,9 @@ print(token)
 '@ | python -c "import sys; exec(sys.stdin.read())" $dcMemberUsername
 ```
 
-数据库只存 Token 哈希，无法查询回原值。仅在没有录屏或终端日志采集的私有终端执行，此处输出的 Token 通过团队认可的安全渠道发给本人。停用成员时，可由数据库管理员将对应账号的 `users.is_active` 设为 `false`，阻止后续客户端认证和卡片操作。停用账号不会主动终止成员机器上已启动的训练。
+</details>
+
+数据库只存 Token 哈希，无法查询回原值。请通过团队认可的安全渠道把 Token 发给本人。停用成员时，可由数据库管理员将对应账号的 `users.is_active` 设为 `false`，阻止后续客户端认证和卡片操作。已经启动的训练会继续在成员机器上运行。
 
 ### 3. 发放接入信息并验收
 
