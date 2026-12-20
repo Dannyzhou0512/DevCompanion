@@ -6,6 +6,7 @@ import html
 import json
 import logging
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -24,10 +25,10 @@ from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from server import config as server_config
+from server import config as server_config, data_tasks
 from redis.exceptions import RedisError
 from server.bitable_sync import enqueue_task_archive
-from server.task_state import active_incident, root_for_task, task_command
+from server.task_state import active_incident, latest_payload, root_for_task, task_command
 from server.db import SessionLocal
 from server.models import Agent, Task, TaskEvent, User
 from server.redis_client import redis_client
@@ -35,7 +36,7 @@ from server.redis_client import redis_client
 logger = logging.getLogger(__name__)
 
 HANG_ACTIONS = ("continue_wait", "force_restart")
-ACTIONS = ("restart_lower_bs", "ignore", *HANG_ACTIONS)
+ACTIONS = ("restart_lower_bs", "ignore", *HANG_ACTIONS, *data_tasks.DATA_ACTIONS)
 COMMAND_TTL_SEC = 600
 MAX_TAIL_LOG_CHARS = 1200
 
@@ -169,7 +170,7 @@ def _card_context(
     lines = (task.tail_logs or "").splitlines()[-15:]
     log_text = "\n".join(lines).strip() or "(无日志输出)"
     if len(log_text) > MAX_TAIL_LOG_CHARS:
-        log_text = "..." + log_text[-MAX_TAIL_LOG_CHARS:]
+        log_text = "...\n" + log_text[-(MAX_TAIL_LOG_CHARS - 4):]
 
     current_bs = _parse_batch_size(task.args or "")
     target = _infer_target_batch_size(task.args or "", diag.get("recommended_batch_size"))
@@ -223,10 +224,10 @@ def _summary_elements(ctx: dict[str, Any]) -> list[dict[str, Any]]:
         f"**退出码**：{_escape_md(ctx['exit_code'])}\n"
         f"**当前重试计数**：{ctx['retries']}/{ctx['limit']}"
     )
-    logs_md = f"**最近 15 行日志摘要**：\n```\n{_escape_md(ctx['log_text'])}\n```"
     return [
         {"tag": "markdown", "content": info_md},
-        {"tag": "markdown", "content": logs_md},
+        {"tag": "div", "text": {"tag": "plain_text",
+                               "content": f"最近 15 行日志摘要\n{ctx['log_text']}"}},
     ]
 
 
@@ -457,6 +458,37 @@ def send_monitor_card(open_id: str, task: Task, event: str, incident=None) -> bo
     })
 
 
+_DATA_ACTION_LABELS = {
+    "resume_download": "继续续传", "rerun_task": "重跑", "ignore": "忽略",
+}
+
+
+def build_data_card(task, outcome):
+    title, reason = outcome["title"], outcome["reason"]
+    message = f"任务 {task.id}\n{data_tasks.describe(outcome)}"
+    if outcome["actions"]:
+        message += "\n请在 10 分钟内处理，并保持原终端运行。"
+    elements = [{"tag": "div", "text": {"tag": "plain_text", "content": message}}]
+    if outcome["actions"]:
+        elements.append({"tag": "action", "actions": [
+            {
+                "tag": "button", "text": {"tag": "plain_text", "content": _DATA_ACTION_LABELS[action]},
+                "type": "default", "value": {"action": action, "task_id": task.id, "agent_id": task.agent_id},
+            }
+            for action in outcome["actions"]
+        ]})
+    return {"header": {"template": "green" if reason == "ready" else "orange",
+                       "title": {"tag": "plain_text", "content": title}}, "elements": elements}
+
+
+def send_data_card(open_id, task, outcome):
+    try:
+        return _send_interactive_card(open_id, build_data_card(task, outcome))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Feishu data card delivery failed: %s", type(exc).__name__)
+        return False
+
+
 def send_failure_card(
     open_id: str,
     task: Task,
@@ -621,7 +653,7 @@ def check_restart_budget(chain_key: str, max_retries: int | None = None) -> tupl
 
 def _handle_hang_action(db, task, incident_id, action):
     incident = active_incident(db, task)
-    if not incident or incident["incident_id"] != incident_id:
+    if not incident or incident.get("data_observation") or incident["incident_id"] != incident_id:
         return _toast_response("任务已离开本次等待窗口", "warning")
     if task_command(db, task.id).get("incident_id") == incident_id:
         return _toast_response("本次告警已处理，请勿重复操作")
@@ -653,6 +685,39 @@ def _handle_hang_action(db, task, incident_id, action):
     )
 
 
+def _handle_data_action(db, task, action, outcome):
+    if action not in outcome.get("actions", ()) or outcome.get("waiting_until", 0) <= time.time():
+        return _toast_response("此操作不可用或原终端已结束等待", "warning")
+    try:
+        chain_key = root_for_task(db, task)
+    except ValueError:
+        return _toast_response("任务链校验失败", "error")
+    if action != "ignore" and task.retry_count >= server_config.MAX_AUTO_RETRIES:
+        return _toast_response("重试预算已用完，请人工处理", "warning")
+    command = {
+        "task_id": task.id, "command_id": str(uuid.uuid4()), "action": action, "data_task": True,
+        "requested_at": datetime.now(timezone.utc).isoformat(), "expires_at": outcome["waiting_until"],
+    }
+    if action == "ignore":
+        task.status = "ignored"
+        enqueue_task_archive(db, task, status_label=f"{outcome['task_type']} | 已忽略",
+                             action_text="数据阶段告警已忽略", reason=data_tasks.describe(outcome))
+    else:
+        task.status = "restarting"
+        task.retry_count += 1
+        command["retry_count"] = task.retry_count
+    db.add(TaskEvent(task_id=task.id, event_type="feishu_card_action", actor="feishu_user",
+                     payload={"action": action, "command": command}))
+    db.commit()
+    try:
+        redis_client.push_command(task.agent_id, command)
+        if action != "ignore":
+            redis_client.set_retry_count(chain_key, task.retry_count)
+    except RedisError:
+        logger.warning("Redis data command dispatch failed; command remains in task events")
+    return _toast_response("已忽略本次告警" if action == "ignore" else "已提交操作，等待原终端回执")
+
+
 def _handle_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerResponse:
     payload = event.event
     operator = payload.operator if payload else None
@@ -679,6 +744,13 @@ def _handle_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerRespon
             return _handle_hang_action(db, task, value.get("incident_id"), action)
         if task.status != "failed":
             return _toast_response("该任务已处理，请勿重复操作")
+        data_outcome = latest_payload(db, task.id, "data_outcome")
+        if data_outcome:
+            return _handle_data_action(db, task, action, data_outcome)
+        if action in data_tasks.DATA_ACTIONS or latest_payload(
+            db, task.id, "task_started"
+        ).get("task_type", "train") != "train":
+            return _toast_response("任务类型与卡片操作不匹配", "warning")
         if (task.summary or "").startswith(("恢复未进展", "进程树清理未确认")):
             return _toast_response("该任务已转人工，请勿重复操作")
 

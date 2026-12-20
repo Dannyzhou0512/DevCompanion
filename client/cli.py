@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """轻量 CLI 客户端入口：python -m client.cli run [--hang-timeout 秒] -- <子命令及参数>"""
 
+from dataclasses import replace
+from pathlib import Path
+
 import os
 import math
 import shlex
@@ -11,7 +14,7 @@ import time
 
 import httpx
 
-from . import watcher
+from . import data_sentinel, watcher
 from .monitor import MonitorSettings, RunMonitor, positive
 from .metrics import extract_hyperparameters
 from .config import ClientConfig, load_config
@@ -130,10 +133,12 @@ def _parse_timeout_value(raw: str, option: str = 'hang-timeout') -> float:
     return value
 
 
-def _parse_run_args(args: list[str]) -> tuple[float | None, float | None, list[str]]:
+def _parse_run_args(args: list[str]):
     hang_timeout = None
 
     health_window = None
+    task_type = "train"
+    data_path = None
     cmd: list[str] = []
     index = 0
     while index < len(args):
@@ -141,6 +146,23 @@ def _parse_run_args(args: list[str]) -> tuple[float | None, float | None, list[s
         if item == "--":
             cmd = args[index + 1:]
             break
+        option, separator, raw = item.partition("=")
+        if option in ("--task-type", "--data-path"):
+            if not separator:
+                index += 1
+                if index >= len(args):
+                    raise ValueError(f"{option} 缺少参数")
+                raw = args[index]
+            if option == "--task-type":
+                if raw not in data_sentinel.TASK_TYPES:
+                    raise ValueError("--task-type 仅支持 train、download 或 preprocess")
+                task_type = raw
+            else:
+                if not raw or raw.startswith("--"):
+                    raise ValueError("--data-path 必须指定本地路径")
+                data_path = Path(raw)
+            index += 1
+            continue
         if item == "--health-window" or item.startswith("--health-window="):
             option, separator, raw = item.partition("=")
             if not separator:
@@ -165,7 +187,7 @@ def _parse_run_args(args: list[str]) -> tuple[float | None, float | None, list[s
             continue
         cmd = args[index:]
         break
-    return hang_timeout, health_window, cmd
+    return hang_timeout, health_window, task_type, data_path, cmd
 
 
 def _start_heartbeat(cfg: ClientConfig, agent_id: str) -> threading.Thread:
@@ -228,7 +250,9 @@ def _wait_for_command(
     cfg: ClientConfig,
     agent_id: str,
     task_id: str,
+    *, data_task=False,
 ) -> dict | None:
+    actions = ('resume_download', 'rerun_task', 'ignore') if data_task else ('restart_lower_bs', 'ignore', 'abort')
     deadline = time.monotonic() + POLL_TIMEOUT_SEC
     headers = _headers(cfg)
 
@@ -261,7 +285,7 @@ def _wait_for_command(
             if not isinstance(command_id, str) or not command_id:
                 print("[client] 已丢弃缺少有效标识的指令", flush=True)
                 continue
-            if command.get("action") not in ("restart_lower_bs", "ignore", "abort"):
+            if command.get("action") not in actions:
                 print("[client] 已丢弃未知指令", flush=True)
                 time.sleep(POLL_INTERVAL_SEC)
                 continue
@@ -348,16 +372,30 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.reconfigure(errors="replace")
 
     args = list(sys.argv[1:] if argv is None else argv)
-    usage = "用法：dc run [--hang-timeout 秒] [--health-window 秒] -- <子命令及参数>"
+    usage = ("用法：devcompanion run [--task-type {train,download,preprocess}] [--data-path 路径] "
+             "[--hang-timeout 秒] [--health-window 秒] -- <子命令及参数>\n"
+             "      devcompanion data-status <任务 ID>\n"
+             "别名：dc run、dc data-status")
     if not args or args[0] in ("-h", "--help") or args[:2] in (["run", "-h"], ["run", "--help"]):
         print(usage, flush=True)
         return 0
+    if args[:2] in (["data-status", "-h"], ["data-status", "--help"]):
+        print("用法：devcompanion data-status <任务 ID>（别名：dc data-status）\n"
+              "只读查看本地下载状态。请在本机核验源文件和分片，再手动恢复。", flush=True)
+        return 0
+    if args[0] == "data-status" and len(args) == 2:
+        code = data_sentinel.show_state(args[1])
+        if code:
+            print("[client] 找不到有效的本地下载状态")
+        else:
+            print("[client] 状态仅供人工检查。请验证源文件及本地分片，再用本地原命令和环境变量执行。")
+        return code
     if args[0] != "run":
         print(usage, flush=True)
         return 2
 
     try:
-        hang_timeout, health_window, cmd = _parse_run_args(args[1:])
+        hang_timeout, health_window, task_type, data_path, cmd = _parse_run_args(args[1:])
     except ValueError as exc:
         print(f"[client] 参数错误：{exc}\n{usage}", flush=True)
         return 2
@@ -371,6 +409,10 @@ def main(argv: list[str] | None = None) -> int:
     if hang_timeout is None:
         hang_timeout = positive(os.getenv("DC_HANG_TIMEOUT"), DEFAULT_HANG_TIMEOUT, math.inf)
     settings = MonitorSettings.from_env(hang_timeout, health_window)
+    data_task = task_type != 'train'
+    download = data_sentinel.Download.prepare(cmd, data_path) if task_type == 'download' else None
+    if data_task:
+        settings = replace(settings, cpu_only=True, auto_terminate=False)
     headers = _headers(cfg)
 
     with httpx.Client(timeout=15.0) as http:
@@ -422,6 +464,10 @@ def main(argv: list[str] | None = None) -> int:
                 "monitor_protocol": 1,
                 "health_window_sec": health_window,
             }
+            if data_task:
+                # Data commands and logs may contain credentials in arbitrary tool-specific syntax.
+                start_payload.update(task_type=task_type, task_name=task_type,
+                                     command=download.tool if download else task_type, args="", argv=[])
             try:
                 resp = http.post(
                     f"{cfg.server_url}/api/v1/tasks/start",
@@ -439,6 +485,9 @@ def main(argv: list[str] | None = None) -> int:
             if not task_id:
                 print("[client] 任务开始响应缺少 task_id", flush=True)
                 return 1
+            if data_task and start_data.get("task_type") != task_type:
+                print("[client] 数据任务需要支持 task_type 的服务端。", flush=True)
+                return 1
             if not root_task_id:
                 root_task_id = start_data.get("root_task_id") or task_id
             retry_info = f"，重试 {retry_count} 次" if retry_count else ""
@@ -447,13 +496,50 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
+            data_reason = None
+            negotiated = start_data.get("monitor_protocol") == 1
             try:
-                negotiated = start_data.get("monitor_protocol") == 1
                 monitor = _run_monitor(
                     http, cfg, agent_id, task_id, settings,
                     restarted=parent_task_id is not None, negotiated=negotiated,
                 )
-                result = watcher.run_command(current_cmd, hang_timeout=hang_timeout, monitor=monitor)
+                if data_task:
+                    tool = download.tool if download else ""
+                    reasons = set()
+
+                    def observe(line):
+                        reasons.add(data_sentinel.classify(task_type, tool, 0, sanitize_text(line)))
+
+                    monitor.poll = None
+                    staged = download and download.staged is not None
+                    if staged and monitor.emit:
+                        report = monitor.emit
+                        # A zero exit is provisional until the staged file passes validation.
+                        monitor.emit = lambda event, **fields: (
+                            True if event == "recovered" else report(event, **fields)
+                        )
+                    if download and not staged:
+                        download.capture_source()
+                    try:
+                        result = watcher.run_command(current_cmd, hang_timeout=hang_timeout,
+                                                     monitor=monitor, log_observer=observe)
+                        reasons.add(data_sentinel.classify(
+                            task_type, tool, result["exit_code"], sanitize_text(result.get("tail_logs") or ""),
+                        ))
+                        priority = ("source_changed", "transfer_interrupted", "disk_full",
+                                    "missing_file", "permission", "parse_error")
+                        data_reason = next((reason for reason in priority if reason in reasons),
+                                           "download_error" if download else "preprocess_error")
+                        if staged and (data_reason == "source_changed" or
+                                       (result["exit_code"] == 0 and not download.publish())):
+                            result["exit_code"] = 1
+                            data_reason = "source_changed"
+                    finally:
+                        if staged:
+                            download.close()
+                            current_cmd = list(cmd)
+                else:
+                    result = watcher.run_command(current_cmd, hang_timeout=hang_timeout, monitor=monitor)
             except KeyboardInterrupt:
                 print("[client] 已被用户中断。", flush=True)
                 return 130
@@ -467,7 +553,9 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
 
-            tail_clean, redacted_count = sanitize_text_with_count(result.get("tail_logs") or "")
+            tail_clean, redacted_count = sanitize_text_with_count(
+                "" if data_task else result.get("tail_logs") or "",
+            )
             if redacted_count > 0:
                 print(
                     f"[client] 本地脱敏：日志中已替换 {redacted_count} 处敏感信息",
@@ -485,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
             }
             disposition = result.get("monitor_action") or {}
             recovery = result.get("recovery_result")
+            if data_task and data_reason == "source_changed" and result["exit_code"] != 0:
+                recovery = None
             fast_crash = recovery == "fast_crash"
             if negotiated and recovery:
                 finish_payload["recovery_result"] = recovery
@@ -492,12 +582,38 @@ def main(argv: list[str] | None = None) -> int:
                 finish_payload["monitor_command_id"] = disposition["command_id"]
             if negotiated and cleanup_failed:
                 finish_payload["monitor_cleanup_failed"] = True
+            can_resume = False
+            if data_task:
+                resume_unavailable = None
+                if download and result["exit_code"] != 0 and data_reason in ("source_changed", "transfer_interrupted"):
+                    can_resume = download.assess(data_path, data_reason)
+                    if (data_reason == "transfer_interrupted"
+                            and data_sentinel.has_aria2_control(download.tool, data_path)):
+                        can_resume = False
+                        resume_unavailable = "aria2_control_file"
+                        print("[client] 检测到或无法确认 .aria2 控制文件，无法验证已下载分块。"
+                              "请保留分片和控制文件，核对源文件后在本机用原 aria2c 命令续传。",
+                              flush=True)
+                    saved = data_sentinel.save_state(task_id, download.tool, can_resume,
+                                                     download.snapshot, download.source, data_reason)
+                    can_resume = can_resume and saved
+                    if saved:
+                        print(f"[client] 本地下载状态：devcompanion data-status {task_id}", flush=True)
+                    else:
+                        print("[client] 无法保存本地下载状态。", flush=True)
+                finish_payload["data_result"] = {
+                    "reason": "ready" if result["exit_code"] == 0 else data_reason,
+                    "can_resume": can_resume,
+                    "resume_unavailable": resume_unavailable,
+                    "summary": (data_sentinel.summarize(data_path) or None) if result["exit_code"] == 0 else None,
+                }
             for key in ("final_metrics", "best_metrics"):
-                if result.get(key):
+                if not data_task and result.get(key):
                     finish_payload[key] = result[key]
-            hyperparameters = extract_hyperparameters(args_clean)
-            if hyperparameters:
-                finish_payload["hyperparameters"] = hyperparameters
+            if not data_task:
+                hyperparameters = extract_hyperparameters(args_clean)
+                if hyperparameters:
+                    finish_payload["hyperparameters"] = hyperparameters
             try:
                 resp = http.post(
                     f"{cfg.server_url}/api/v1/tasks/{task_id}/finish",
@@ -545,14 +661,15 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
             try:
-                command = _wait_for_command(http, cfg, agent_id, task_id)
+                command = (_wait_for_command(http, cfg, agent_id, task_id, data_task=True)
+                           if data_task else _wait_for_command(http, cfg, agent_id, task_id))
             except KeyboardInterrupt:
                 print("[client] 已中断指令轮询。", flush=True)
                 return 0
 
             if command is None:
                 print("[client] 等待手机指令超时，退出。", flush=True)
-                return 0
+                return 1 if data_task else 0
 
             action = command["action"]
             cmd_task_id = task_id
@@ -571,6 +688,25 @@ def main(argv: list[str] | None = None) -> int:
                     command["command_id"],
                 )
                 return 0
+
+            if data_task:
+                replay_argv = list(cmd)
+                if action == "resume_download" or (download and download.explicit):
+                    replay_argv = download.stage(cmd) if download and can_resume else None
+                if replay_argv is None:
+                    print("[client] 续传验证失败，已保留原文件，请人工检查源与分片。", flush=True)
+                    _report_action_result(http, cfg, task_id, action, "resume_blocked", "",
+                                          requested_at, command["command_id"])
+                    return 1
+                if not _report_action_result(http, cfg, task_id, action, "action_received", "",
+                                             requested_at, command["command_id"]):
+                    if download:
+                        download.close()
+                    return 1
+                current_cmd = replay_argv
+                parent_task_id = task_id
+                retry_count += 1
+                continue
 
             if action == "abort":
                 print("[client] 服务端已触发熔断，终止等待并退出", flush=True)

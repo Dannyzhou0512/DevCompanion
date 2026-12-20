@@ -71,7 +71,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> bool:
 
 
 def run_command(cmd: list[str], hang_timeout: float | None = None, *, monitor=None,
-                sampler_factory=ProcessActivity) -> dict:
+                sampler_factory=ProcessActivity, log_observer=None) -> dict:
     if not cmd:
         return {
             "exit_code": 2,
@@ -134,6 +134,9 @@ def run_command(cmd: list[str], hang_timeout: float | None = None, *, monitor=No
                 clean_line = line.rstrip("\r\n")
                 tail.append(clean_line)
                 # 本地终端也仅显示脱敏后的内容
+                if log_observer is not None:
+                    log_observer(clean_line)
+                    continue
                 safe_line = sanitize_text(clean_line)
                 with metrics_lock:
                     tracker.observe(safe_line)

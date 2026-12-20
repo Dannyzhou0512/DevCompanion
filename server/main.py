@@ -14,13 +14,13 @@ from redis.exceptions import RedisError
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from server import config as server_config, run_monitor
+from server import config as server_config, data_tasks, run_monitor
 from server.auth import get_current_user
 from server.bitable_sync import enqueue_task_archive
 from server.db import engine, get_db
 from server.diagnoser import diagnose_failure
 from server.experiment_results import clean_results
-from server.feishu_bot import send_failure_card, send_success_card
+from server.feishu_bot import send_data_card, send_failure_card, send_success_card
 from server.models import Agent, Task, TaskEvent, User, utcnow
 from server.redis_client import redis_client
 from server.sanitizer import sanitize_argv, sanitize_text
@@ -92,6 +92,7 @@ class TaskStartIn(BaseModel):
     parent_task_id: str | None = None
     monitor_protocol: Literal[1] | None = None
     health_window_sec: float = Field(default=60, gt=0, le=3600)
+    task_type: data_tasks.DataTaskType = "train"
 
 
 class TaskFinishIn(BaseModel):
@@ -108,6 +109,7 @@ class TaskFinishIn(BaseModel):
     hyperparameters: dict[str, Any] = Field(default_factory=dict, max_length=12)
     monitor_command_id: str | None = Field(default=None, max_length=64)
     monitor_cleanup_failed: bool = False
+    data_result: data_tasks.DataResult | None = None
     recovery_result: Literal["recovered", "fast_crash", "recovery_stalled"] | None = None
 
 
@@ -250,6 +252,11 @@ def start_task(
     )
     command_clean = sanitize_text(body.command)
     task_name_clean = sanitize_text(body.task_name)[:255]
+    if body.task_type != "train":
+        tool = body.command if body.command in data_tasks.DOWNLOAD_TOOLS else "custom"
+        command_clean = tool if body.task_type == "download" else "preprocess"
+        args_clean = ""
+        task_name_clean = body.task_type
     retry_count = 0
     root_task_id = None
     if body.parent_task_id:
@@ -257,6 +264,10 @@ def start_task(
         if parent.agent_id != agent.id or parent.status not in ("restarting", "action_received"):
             raise HTTPException(409, "父任务不属于当前 Agent")
         root_task_id = _validated_root(db, parent, body.root_task_id)
+        if latest_payload(db, parent.id, "task_started").get("task_type", "train") != body.task_type:
+            raise HTTPException(409, "重跑必须沿用原任务类型")
+        if body.task_type != "train" and parent.status != "action_received":
+            raise HTTPException(409, "数据阶段重跑需要原终端确认指令")
         existing_child = db.scalar(select(TaskEvent.id).where(
             TaskEvent.event_type == "task_started",
             TaskEvent.payload["parent_task_id"].astext == parent.id,
@@ -295,6 +306,7 @@ def start_task(
                 "root_task_id": root_task_id,
                 "parent_task_id": body.parent_task_id,
                 "monitor_protocol": body.monitor_protocol,
+                "task_type": body.task_type,
                 "health_window_sec": body.health_window_sec if body.parent_task_id else None,
             },
         )
@@ -307,6 +319,7 @@ def start_task(
         "root_task_id": root_task_id,
         "retry_count": retry_count,
         "monitor_protocol": body.monitor_protocol,
+        "task_type": body.task_type,
     }
 
 
@@ -332,12 +345,15 @@ def finish_task(
     root_task_id = _validated_root(db, task, body.root_task_id)
     if task.status != "running":
         failed_notify = latest_payload(db, task.id, "card_notify_failed", "monitor_manual_failure")
+        data_outcome = latest_payload(db, task.id, "data_outcome")
+        data_window_open = (not data_outcome or bool(data_outcome.get("actions"))
+                            and data_outcome.get("waiting_until", 0) > time.time())
         pending = _pending_task_command(db, task.id)
         return {
             "status": task.status,
             "awaiting_command": bool(pending or
                                      (task.status == "failed" and current_user.feishu_open_id
-                                      and not failed_notify)),
+                                      and not failed_notify and data_window_open)),
             "retry_count": task.retry_count,
         }
     finished_at = utcnow()
@@ -348,8 +364,13 @@ def finish_task(
     else:
         duration_sec = None
 
-    tail_clean = sanitize_text(body.tail_logs or "")
+    started = latest_payload(db, task.id, "task_started")
+    task_type = started.get("task_type", "train")
+    data_task = task_type != "train"
+    tail_clean = "" if data_task else sanitize_text(body.tail_logs or "")
     failure_type = sanitize_text(body.failure_type) if body.failure_type else None
+    if data_task and failure_type != "hang":
+        failure_type = None
 
     task.exit_code = body.exit_code
     task.tail_logs = tail_clean
@@ -381,8 +402,16 @@ def finish_task(
             raise HTTPException(409, "进程树清理结果不属于当前任务")
         return run_monitor.finish_failure(db, task, current_user, event_payload, root_task_id, "cleanup_failed")
 
+    data_outcome = None
+    if data_task:
+        data_outcome = data_tasks.outcome(
+            task_type, body.exit_code, body.data_result,
+            retries_left=task.retry_count < server_config.MAX_AUTO_RETRIES,
+        )
+        event_payload["data_outcome"] = data_outcome
+
     notify_health = None
-    if body.recovery_result:
+    if body.recovery_result and not (data_outcome and data_outcome["reason"] == "source_changed"):
         started = latest_payload(db, task.id, "task_started")
         if started.get("monitor_protocol") != 1 or not started.get("parent_task_id"):
             raise HTTPException(409, "恢复结果不属于当前任务")
@@ -401,6 +430,26 @@ def finish_task(
             if phase == "recovery_stalled" and notify_health:
                 run_monitor.notify(current_user, task, phase)
             return result
+
+    if data_outcome:
+        task.status = "succeeded" if body.exit_code == 0 else "failed"
+        task.summary = data_tasks.describe(data_outcome)
+        run_monitor.add_event(db, task, "data_outcome", data_outcome)
+        run_monitor.add_event(db, task, "task_finished" if body.exit_code == 0 else "task_failed",
+                              event_payload)
+        enqueue_task_archive(db, task, status_label=data_outcome["title"], reason=task.summary,
+                             action_text="数据阶段归档")
+        db.commit()
+        if notify_health:
+            run_monitor.notify(current_user, task, notify_health)
+        if not current_user.feishu_open_id:
+            return {"status": task.status, "notify_status": "user_not_bound", "awaiting_command": False}
+        sent = send_data_card(current_user.feishu_open_id, task, data_outcome)
+        if not sent:
+            run_monitor.add_event(db, task, "card_notify_failed", {"error": "send_failed"})
+            db.commit()
+        return {"status": task.status, "notify_status": "sent" if sent else "send_failed",
+                "awaiting_command": bool(sent and data_outcome["actions"])}
 
     if body.exit_code == 0:
         experiment = clean_results(body.final_metrics, body.best_metrics, body.hyperparameters)
@@ -581,6 +630,8 @@ _ACTION_TRANSITIONS = {
     "abort": ("circuit_broken", {"circuit_broken"}),
     "ignore": ("ignored", {"ignored"}),
     "restart_lower_bs": ("restarting", {"action_received", "cannot_downscale"}),
+    "resume_download": ("restarting", {"action_received", "resume_blocked"}),
+    "rerun_task": ("restarting", {"action_received", "resume_blocked"}),
 }
 
 
@@ -609,7 +660,9 @@ def report_action_result(
             or task.status != transition[0] or body.status not in transition[1]):
         raise HTTPException(409, "指令或任务状态不允许此回执")
 
-    detail = sanitize_text(body.detail or "")
+    if command.get("data_task") and command["expires_at"] <= time.time():
+        raise HTTPException(409, "数据阶段指令已过期")
+    detail = "" if command.get("data_task") else sanitize_text(body.detail or "")
     task.status = body.status
     db.add(TaskEvent(
         task_id=task.id,
@@ -629,7 +682,16 @@ def report_action_result(
             db, task, status_label=label, action_text=detail or label,
             reason=f"客户端回执: {task.status}", diagnosis=_latest_diagnosis(db, task.id),
         )
+    if command.get("data_task") and body.status == "resume_blocked":
+        reason = data_tasks.outcome("download", 1, data_tasks.DataResult(reason="source_changed"),
+                                    retries_left=False)
+        enqueue_task_archive(db, task, status_label=reason["title"], reason=data_tasks.describe(reason),
+                             action_text="校验失败，转人工")
     db.commit()
+    if command.get("data_task") and body.status == "resume_blocked" and current_user.feishu_open_id:
+        send_data_card(current_user.feishu_open_id, task, reason)
+    if body.action in data_tasks.DATA_ACTIONS and body.status == "action_received":
+        run_monitor.notify(current_user, task, "action_received")
     if (body.action == "restart_lower_bs" and task.status == "action_received"
             and latest_payload(db, task.id, "task_started").get("monitor_protocol") == 1):
         run_monitor.notify(current_user, task, "action_received")

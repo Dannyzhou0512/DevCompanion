@@ -68,6 +68,7 @@ def record(db, task, user, body):
             "incident_id": body.incident_id,
             "expires_at": time.time() + body.wait_sec,
             "gpu_attribution": body.gpu_attribution,
+            "data_observation": started.get("task_type", "train") != "train",
         }
         add_event(db, task, "monitor_incident", incident)
     else:
@@ -80,7 +81,8 @@ def record(db, task, user, body):
             raise HTTPException(409, "恢复阶段不可回退")
         add_event(db, task, "monitor_health", {"phase": body.event})
     db.commit()
-    return {"status": "recorded", "notify_status": notify(user, task, body.event, incident)}
+    actionable = incident if incident and not incident.get("data_observation") else None
+    return {"status": "recorded", "notify_status": notify(user, task, body.event, actionable)}
 
 
 def acknowledge(db, task, user, body, command):

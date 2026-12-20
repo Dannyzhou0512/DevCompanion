@@ -265,7 +265,7 @@ def test_circuit_breaker() -> None:
 
 
 def test_feishu_card() -> None:
-    from server.feishu_bot import build_failure_card
+    from server.feishu_bot import MAX_TAIL_LOG_CHARS, _build_processed_card, build_failure_card
 
     diag = {
         "error_type": "CUDA_OOM",
@@ -317,16 +317,22 @@ def test_feishu_card() -> None:
         and has_restart_button,
         f"has_restart_button={has_restart_button}, buttons={buttons}",
     )
-    markdown_elements = [
-        e for e in parsed_card.get("elements", []) if e.get("tag") == "markdown"
-    ]
+    long_task = SimpleNamespace(**vars(task))
+    long_task.tail_logs = "omitted row\n" * 15 + "x" * 1400 + "\n" + task.tail_logs
+    circuit_card = _build_processed_card(long_task, user, agent, diag, mode="circuit")
+    failure_log = parsed_card["elements"][1]["text"]
+    circuit_log = circuit_card["elements"][1]["text"]
+    summary = circuit_log["content"].split("\n", 1)[1]
     check(
-        "失败卡片使用 markdown 元素且尖括号已安全转义",
-        len(markdown_elements) >= 2
-        and "&lt;module&gt;" in card_text
-        and "<module>" not in card_text
-        and "lark_md" not in card_text,
-        f"markdown_elements={len(markdown_elements)}",
+        "失败和熔断卡片按纯文本保留 <module>、换行和有界尾部",
+        failure_log["tag"] == circuit_log["tag"] == "plain_text"
+        and task.tail_logs in failure_log["content"]
+        and task.tail_logs in summary
+        and "&lt;module&gt;" not in json.dumps([failure_log, circuit_log])
+        and summary.startswith("...\n")
+        and "omitted row" not in summary
+        and len(summary) == MAX_TAIL_LOG_CHARS,
+        f"circuit_summary_chars={len(summary)}",
     )
 
     hang_diag = {
