@@ -1,63 +1,32 @@
-<h1 align="center">DevCompanion</h1>
+# DevCompanion
 
-<p align="center">零代码侵入接管科研实验，敏感日志和参数先在本机脱敏，用手机飞书看训练与数据任务的结果和告警，并远程处置异常。</p>
+**训练跑在本机，告警和处置在飞书。**
 
-<p align="center">
-  <a href="https://pypi.org/project/devcompanion-client/"><img alt="PyPI 版本" src="https://img.shields.io/pypi/v/devcompanion-client"></a>
-  <a href="https://github.com/Dannyzhou0512/DevCompanion/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/Dannyzhou0512/DevCompanion"></a>
-  <a href="https://pypi.org/project/devcompanion-client/"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB"></a>
-  <a href="https://github.com/Dannyzhou0512/DevCompanion/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-555555"></a>
-</p>
-
-<p align="center">
-  <a href="#快速开始">快速开始</a> · <a href="#服务端部署">服务端部署</a> · <a href="#系统架构">系统架构</a> · <a href="#实验台账">实验台账</a> · <a href="#排障与验收">排障与验收</a>
-</p>
-
-## 一行上手
+给科研训练、下载和清洗命令加一层监控。任务异常时，日志先在本机脱敏，再用飞书通知你。
 
 ```sh
 pip install -U devcompanion-client
 devcompanion run -- python train.py --batch-size 64
 ```
 
-需要 Python 3.10+、可达的 DevCompanion 服务端，以及管理员发放的 API Token。首次接收飞书卡片前，请先完成[账号绑定](#快速开始)。`devcompanion` 是主命令。`dc` 是别名，在 Linux/macOS 上可能与系统工具 `/usr/bin/dc` 同名。
+[连接已有服务端](#快速开始) · [首次部署](#服务端部署) · [系统架构](#系统架构)
 
-<!--
-## 效果展示
+> **一次夜间训练**<br>
+> CUDA 显存不足 → 飞书告警 → 点「降参重跑」 → 客户端降低 batch size 重试。<br>
+> 重跑很快再次崩溃时会熔断。正常完成时，飞书发喜报，归档保留最佳和最终指标。
 
-仅截取飞书卡片本体、勿含隐私信息。补齐以下四张截图后再取消整段注释。
+## 任务结束时会发生什么
 
-<table>
-<tr><td><img src="docs/images/card-success.png" alt="训练成功"></td><td><img src="docs/images/card-oom.png" alt="显存不足"></td></tr>
-<tr><td><img src="docs/images/card-hang.png" alt="疑似假死"></td><td><img src="docs/images/card-data.png" alt="数据就绪"></td></tr>
-</table>
--->
-
-## 四种结局统一接管
-
-| 任务结局 | 飞书反馈与处置 |
-| --- | --- |
-| 训练成功 | 发送喜报，展示耗时、Git 短版本，以及日志中的最佳指标与最终指标。 |
-| 训练崩溃 | 发送脱敏告警。符合条件的 CUDA OOM 可降低 `--batch-size` 后重跑，快速连崩或用完重试预算时熔断。 |
-| 疑似假死 | 日志静默且目标进程树持续低活跃时先告警，可在卡片上继续等待或强行重启。默认保留进程。 |
-| 数据・下载・清洗 | 数据就绪或清洗完成时报告文件摘要。下载中断可在校验通过后续传，清洗失败可重跑或忽略。 |
-
-## 为什么是 DevCompanion？
-
-- **零代码侵入**。原命令放在 `devcompanion run --` 后，训练和数据脚本照常在本机运行。
-- **极简客户端**。训练机只需 Python、`httpx` 和 `python-dotenv`。
-- **免公网 IP**。飞书事件与按钮回调使用 WebSocket 长连接，无需向公网开放回调地址。训练机需能访问网关。
-- **台账自动沉淀**。任务状态与待发记录一起落库，飞书多维表格可配置实验对比和故障复盘视图。
-
-## 系统架构
-
-客户端在本机监控进程树和日志，脱敏后向 FastAPI 上报。PostgreSQL 保存任务与 Outbox，Redis 保存任务级指令。飞书 Worker 通过长连接接收卡片操作，Outbox Worker 将归档写入多维表格。
-
-![DevCompanion 三列架构图](https://raw.githubusercontent.com/Dannyzhou0512/DevCompanion/main/docs/images/architecture.png)
+- **训练完成** · 在飞书看耗时、Git 短版本、最佳指标和最终指标。
+- **训练崩溃** · 收到脱敏告警，支持对符合条件的 CUDA OOM 降参重跑。
+- **疑似假死** · 日志静默且进程持续低活跃时先提醒，可继续等待或强行重启。
+- **下载或清洗** · 收到结果和文件摘要，符合校验条件的下载可续传，清洗失败可重跑。
 
 ## 快速开始
 
-**团队已部署服务端时**，向管理员领取网关地址和 API Token。在与团队机器人**私聊**时发送 `bind <你的API Token>`，再发送 `ping` 确认绑定。用同一个 Token 配置训练机。
+客户端需要 **Python 3.10+**。如果团队还没有网关，从[服务端部署](#服务端部署)开始。
+
+向管理员领取网关地址和 API Token。在与团队机器人**私聊**时发送 `bind <你的API Token>`，再发送 `ping` 确认绑定。用同一个 Token 配置训练机。
 
 ```powershell
 $env:DC_SERVER_URL = 'https://devcompanion.example.org'
@@ -78,7 +47,7 @@ devcompanion run --task-type preprocess --data-path cleaned -- python clean.py -
 devcompanion data-status '终端显示的任务 ID'
 ```
 
-下载示例使用 `curl.exe` 以避开 PowerShell 5.1 的 `curl` 别名。在 Linux/macOS 上使用 `curl`。
+主命令为 `devcompanion`。别名 `dc` 在 Linux/macOS 上可能与 `/usr/bin/dc` 同名。下载示例使用 `curl.exe` 以避开 PowerShell 5.1 的 `curl` 别名。在 Linux/macOS 上使用 `curl`。
 
 <details>
 <summary>CLI 命令与参数</summary>
@@ -189,6 +158,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_dev.ps1 -NoLaunch
 
 </details>
 
+## 系统架构
+
+客户端在本机监控进程树和日志，脱敏后向 FastAPI 上报。PostgreSQL 保存任务与 Outbox，Redis 保存任务级指令。飞书 Worker 通过长连接接收卡片操作，Outbox Worker 将归档写入多维表格。
+
+![DevCompanion 三列架构图](https://raw.githubusercontent.com/Dannyzhou0512/DevCompanion/main/docs/images/architecture.png)
+
 ## 实验台账
 
 在飞书多维表格创建七个同名文本字段。`时间` 按 `YYYY-MM-DD HH:MM:SS` 字符串写入。
@@ -217,6 +192,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_dev.ps1 -NoLaunch
 `best_epoch` 优先使用显式标注。自动推断依次从 `val_acc`、`val_loss`、`rmse`、`mae`、`f1`、`auc`、`acc`、`loss`、`train_acc`、`train_loss` 中取有轮次的指标。显式最佳指标缺少明确轮次时省略 `best_epoch`。XGBoost 保留原始迭代编号。
 
 </details>
+
+<!--
+## 效果展示
+
+仅截取飞书卡片本体、勿含隐私信息。补齐以下四张截图后再取消整段注释。
+
+<table>
+<tr><td><img src="docs/images/card-success.png" alt="训练成功"></td><td><img src="docs/images/card-oom.png" alt="显存不足"></td></tr>
+<tr><td><img src="docs/images/card-hang.png" alt="疑似假死"></td><td><img src="docs/images/card-data.png" alt="数据就绪"></td></tr>
+</table>
+-->
 
 ## 安全与隐私边界
 
@@ -289,3 +275,10 @@ python -B -m tests.eval_metrics
 ## License
 
 [MIT](LICENSE)
+
+<p>
+  <a href="https://pypi.org/project/devcompanion-client/"><img alt="PyPI 版本" src="https://img.shields.io/pypi/v/devcompanion-client?style=flat-square"></a>
+  <a href="https://github.com/Dannyzhou0512/DevCompanion/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/Dannyzhou0512/DevCompanion?style=flat-square"></a>
+  <a href="https://pypi.org/project/devcompanion-client/"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square"></a>
+  <a href="https://github.com/Dannyzhou0512/DevCompanion/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-555555?style=flat-square"></a>
+</p>
