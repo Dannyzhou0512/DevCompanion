@@ -9,7 +9,7 @@ pip install -U devcompanion-client
 devcompanion run -- python train.py --batch-size 64
 ```
 
-[连接已有服务端](#快速开始) · [首次部署](#服务端部署) · [系统架构](#系统架构)
+[连接已有服务端](#快速开始) · [团队成员开户](#团队成员开户) · [首次部署](#服务端部署) · [系统架构](#系统架构)
 
 > **一次夜间训练**<br>
 > CUDA 显存不足 → 飞书告警 → 点「降参重跑」 → 客户端降低 batch size 重试。<br>
@@ -26,21 +26,25 @@ devcompanion run -- python train.py --batch-size 64
 
 客户端需要 **Python 3.10+**。如果团队还没有网关，从[服务端部署](#服务端部署)开始。
 
-向管理员领取网关地址和 API Token。在与团队机器人**私聊**时发送 `bind <你的API Token>`，再发送 `ping` 确认绑定。用同一个 Token 配置训练机。
+向管理员领取网关地址、本人专用的 API Token 和团队机器人入口。组员只需在运行训练的机器上安装客户端。用自己的飞书账号**私聊**机器人，发送 `bind <你的API Token>`（将占位符换成本人的 Token，不带尖括号），再发送 `ping`，确认回复中的账号名正确。训练机使用本人绑定时用的 Token。
 
 ```powershell
+python -m pip install -U devcompanion-client
 $env:DC_SERVER_URL = 'https://devcompanion.example.org'
 $dcSecret = Read-Host 'DevCompanion API Token' -AsSecureString
 $env:DC_API_TOKEN = ([System.Net.NetworkCredential]::new('', $dcSecret)).Password
 $dcSecret.Dispose()
 Remove-Variable dcSecret
 
-devcompanion run -- python train.py --batch-size 64
+devcompanion run -- python -c "print('DevCompanion smoke test')"
 ```
+
+把示例地址换成管理员提供的网关地址。环境变量仅对当前 PowerShell 窗口及其子进程生效。先运行测试命令，确认自己收到飞书成功卡片，再启动正式训练。清理当前窗口的 Token 可执行 `Remove-Item Env:DC_API_TOKEN`。
 
 保持客户端进程运行，才能接收飞书处置指令。使用仓库源码时，可从仓库根目录执行 `python -m client.cli run -- python tests/mock_success.py` 验证成功喜报。新版运行中卡片操作需要客户端和服务端都支持对应协议，建议同步升级。
 
 ```powershell
+devcompanion run -- python train.py --batch-size 64
 devcompanion run --hang-timeout 900 --health-window 60 -- python train.py --batch-size 64
 devcompanion run --task-type download --data-path dataset.tar -- curl.exe -C - -o dataset.tar https://example.org/dataset.tar
 devcompanion run --task-type preprocess --data-path cleaned -- python clean.py --output cleaned
@@ -96,15 +100,17 @@ devcompanion data-status '终端显示的任务 ID'
 
 参考 [`.env.example`](.env.example) 填写自己的数据库密码、飞书应用凭据和多维表格标识。首次部署可用 `Copy-Item .env.example .env` 创建配置文件，已有部署沿用自己的配置。将 `.env` 留在本机。
 
+正式部署可以用以下命令初始化数据表。
+
 ```powershell
 docker compose up -d
 docker compose ps
 python -m pip install -r requirements.txt -r server/requirements.txt
-python -m server.init_db --create-demo-users
+python -m server.init_db
 python -m server.test_infra
 ```
 
-首次创建演示账号时，初始化终端仅显示一次明文 Token，请当场保存并通过私下渠道分发。再次运行会跳过已有演示账号。已有可用账号时，可用 `python -m server.init_db` 创建或确认数据表。
+单人演示时可改用 `python -m server.init_db --create-demo-users` 创建 `alice` 和 `bob`。初始化终端只在首次创建时显示这两个账号的 Token，再次运行会跳过已有账号。正式组员按[团队成员开户](#团队成员开户)单独发放账号。
 
 ### 2. 启动服务并绑定飞书
 
@@ -157,6 +163,63 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start_dev.ps1 -NoLaunch
 可选模型接收有界、已脱敏的日志尾部和诊断上下文。HTTP 超时参数为 8 秒，调用或解析失败时回退规则诊断。支持 `PYTHON_DOTENV_DISABLED` 的 python-dotenv 版本可用该库级开关跳过 dotenv 加载。
 
 </details>
+
+## 团队成员开户
+
+**管理员部署一套服务，组员在各自的训练机上安装客户端。** 管理员统一配置飞书应用，并将组员加入应用可用范围。每位组员使用独立的 DevCompanion 账号、API Token 和本人飞书账号。同一个 Token 可用于本人多台训练机。多人共用 Token 会共用任务身份，后来绑定的飞书账号会接管该账号的通知。
+
+### 1. 确认训练机可访问网关
+
+`127.0.0.1` 只对服务端所在机器可用。团队部署时，可以用内网 HTTPS 反向代理转发到本机网关。训练机通过校园网、办公网或 VPN 接入即可，无需在同一 Wi-Fi。手机通过飞书收卡片，只需能正常访问飞书。成员的客户端只连接网关，数据库和 Redis 留在服务端网络。
+
+让组员在**实际运行训练的机器**上把下方示例换成团队的网关地址，再检查连接。
+
+```powershell
+Invoke-RestMethod -Uri 'https://devcompanion.example.org/health' -TimeoutSec 10
+```
+
+`status` 为 `ok` 表示网关、PostgreSQL 和 Redis 正常。连不上时先检查实际网关地址、网关监听、代理和防火墙。飞书收卡另外用下面的测试任务确认。
+
+### 2. 给每位成员创建账号
+
+当前版本没有管理后台或通用开户命令。管理员可在**服务端的仓库根目录**、使用与网关相同的 Python 环境和数据库配置执行以下 PowerShell 命令。请先完成数据库初始化并确认当前环境指向团队实例。每次运行创建一位组员，重名时直接停止，已有账号及其 Token 保持原样。
+
+```powershell
+$dcMemberUsername = Read-Host 'New member username'
+@'
+import re
+import sys
+from secrets import token_urlsafe
+
+from sqlalchemy import select
+
+from server.auth import hash_api_token
+from server.db import SessionLocal
+from server.models import User
+
+username = sys.argv[1] if len(sys.argv) == 2 else ""
+if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", username):
+    raise SystemExit("Use 1-64 letters, digits, dots, underscores or hyphens.")
+
+with SessionLocal() as db:
+    if db.scalar(select(User.id).where(User.username == username)) is not None:
+        raise SystemExit("Username already exists.")
+    token = token_urlsafe(32)
+    db.add(User(username=username, api_token_hash=hash_api_token(token), is_active=True))
+    db.commit()
+
+print("Account created. Copy this API Token now and share it privately:")
+print(token)
+'@ | python -c "import sys; exec(sys.stdin.read())" $dcMemberUsername
+```
+
+数据库只存 Token 哈希，无法查询回原值。仅在没有录屏或终端日志采集的私有终端执行，此处输出的 Token 通过团队认可的安全渠道发给本人。停用成员时，可由数据库管理员将对应账号的 `users.is_active` 设为 `false`，阻止后续客户端认证和卡片操作。停用账号不会主动终止成员机器上已启动的训练。
+
+### 3. 发放接入信息并验收
+
+1. 管理员单独发给组员网关地址、本人账号名、API Token 和机器人入口。需要看实验台账时，另外在飞书多维表格里给组员授权。
+2. 组员按[快速开始](#快速开始)安装客户端，在机器人私聊完成 `bind` 和 `ping`，然后在训练机设置环境变量。
+3. 组员运行 `devcompanion run -- python -c "print('DevCompanion smoke test')"`，确认任务正常结束且自己的飞书收到成功卡片。若 `/health` 正常但未收到卡片，重点检查应用可用范围、绑定结果和飞书 Worker。
 
 ## 系统架构
 
