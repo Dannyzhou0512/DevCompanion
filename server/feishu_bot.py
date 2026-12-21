@@ -5,7 +5,7 @@ import hashlib
 import html
 import json
 import logging
-import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from server import config as server_config, data_tasks
 from redis.exceptions import RedisError
 from server.bitable_sync import enqueue_task_archive
+from server.diagnoser import extract_batch_size
 from server.task_state import active_incident, latest_payload, root_for_task, task_command
 from server.db import SessionLocal
 from server.models import Agent, Task, TaskEvent, User
@@ -39,9 +40,13 @@ HANG_ACTIONS = ("continue_wait", "force_restart")
 ACTIONS = ("restart_lower_bs", "ignore", *HANG_ACTIONS, *data_tasks.DATA_ACTIONS)
 COMMAND_TTL_SEC = 600
 MAX_TAIL_LOG_CHARS = 1200
+SEND_MAX_RETRIES = 2
+SEND_RETRY_BACKOFF_SEC = (0.3, 0.8)
+RETRYABLE_FEISHU_CODES = frozenset({99991400, 99991429, 99991663, 429, 500, 502, 503, 504})
 
-_BATCH_SIZE_EQ_RE = re.compile(r"--batch-size=(\d+)")
-_BATCH_SIZE_SPACE_RE = re.compile(r"--batch-size\s+(\d+)")
+_CLIENT_LOCK = threading.Lock()
+_CACHED_CLIENT_KEY: tuple[str, str] | None = None
+_CACHED_CLIENT: lark.Client | None = None
 
 _STATUS_NOTE = {
     "circuit_broken": "已达到最大自动重试次数，系统已熔断，请人工排查。",
@@ -59,61 +64,97 @@ def _escape_md(value: Any) -> str:
 
 
 def _build_client() -> lark.Client:
-    if not _is_configured(server_config.FEISHU_APP_ID) or not _is_configured(
-        server_config.FEISHU_APP_SECRET
-    ):
+    global _CACHED_CLIENT, _CACHED_CLIENT_KEY
+    app_id = server_config.FEISHU_APP_ID
+    app_secret = server_config.FEISHU_APP_SECRET
+    if not _is_configured(app_id) or not _is_configured(app_secret):
         raise RuntimeError("飞书应用凭证未配置或仍为占位符")
-    return (
-        lark.Client.builder()
-        .app_id(server_config.FEISHU_APP_ID)
-        .app_secret(server_config.FEISHU_APP_SECRET)
-        .log_level(lark.LogLevel.ERROR)
-        .build()
-    )
+    key = (app_id, app_secret)
+    with _CLIENT_LOCK:
+        if _CACHED_CLIENT is not None and _CACHED_CLIENT_KEY == key:
+            return _CACHED_CLIENT
+        client = (
+            lark.Client.builder()
+            .app_id(app_id)
+            .app_secret(app_secret)
+            .log_level(lark.LogLevel.ERROR)
+            .build()
+        )
+        _CACHED_CLIENT = client
+        _CACHED_CLIENT_KEY = key
+        return client
+
+
+def _is_retryable_response(response: Any) -> bool:
+    code = getattr(response, "code", None)
+    try:
+        if code is not None and int(code) in RETRYABLE_FEISHU_CODES:
+            return True
+    except (TypeError, ValueError):
+        pass
+    raw = getattr(response, "raw", None)
+    status = getattr(raw, "status_code", None)
+    return isinstance(status, int) and (status == 429 or status >= 500)
+
+
+def _send_message_with_retry(request: CreateMessageRequest, *, label: str) -> bool:
+    try:
+        client = _build_client()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("%s失败（客户端初始化异常）: %s", label, type(exc).__name__)
+        return False
+
+    for attempt in range(SEND_MAX_RETRIES + 1):
+        try:
+            response = client.im.v1.message.create(request)
+        except (RuntimeError, ValueError) as exc:
+            logger.warning("%s异常: %s", label, type(exc).__name__)
+            return False
+        except Exception as exc:  # noqa: BLE001
+            if attempt < SEND_MAX_RETRIES:
+                backoff = SEND_RETRY_BACKOFF_SEC[min(attempt, len(SEND_RETRY_BACKOFF_SEC) - 1)]
+                time.sleep(backoff)
+                continue
+            logger.warning("%s异常（已重试 %d 次）: %s", label, attempt, type(exc).__name__)
+            return False
+
+        if response.success():
+            return True
+        if attempt < SEND_MAX_RETRIES and _is_retryable_response(response):
+            backoff = SEND_RETRY_BACKOFF_SEC[min(attempt, len(SEND_RETRY_BACKOFF_SEC) - 1)]
+            time.sleep(backoff)
+            continue
+        logger.warning(
+            "%s失败 code=%s msg=%s log_id=%s",
+            label,
+            getattr(response, "code", None),
+            getattr(response, "msg", None),
+            response.get_log_id() if hasattr(response, "get_log_id") else None,
+        )
+        return False
+    return False
 
 
 def send_text_message(open_id: str, text: str) -> bool:
     """向单聊用户发送纯文本消息。"""
-    try:
-        client = _build_client()
-        content = json.dumps({"text": text}, ensure_ascii=False)
-        request = (
-            CreateMessageRequest.builder()
-            .receive_id_type("open_id")
-            .request_body(
-                CreateMessageRequestBody.builder()
-                .receive_id(open_id)
-                .msg_type("text")
-                .content(content)
-                .build()
-            )
+    content = json.dumps({"text": text}, ensure_ascii=False)
+    request = (
+        CreateMessageRequest.builder()
+        .receive_id_type("open_id")
+        .request_body(
+            CreateMessageRequestBody.builder()
+            .receive_id(open_id)
+            .msg_type("text")
+            .content(content)
             .build()
         )
-        response = client.im.v1.message.create(request)
-        if not response.success():
-            logger.warning(
-                "发送文本消息失败 code=%s msg=%s log_id=%s",
-                response.code,
-                response.msg,
-                response.get_log_id(),
-            )
-            return False
-        return True
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("发送文本消息异常: %s", type(exc).__name__)
-        return False
+        .build()
+    )
+    return _send_message_with_retry(request, label="发送文本消息")
 
 
 def _parse_batch_size(args_text: str) -> int | None:
-    if not args_text:
-        return None
-    match = _BATCH_SIZE_EQ_RE.search(args_text) or _BATCH_SIZE_SPACE_RE.search(args_text)
-    if not match:
-        return None
-    try:
-        return int(match.group(1))
-    except ValueError:
-        return None
+    return extract_batch_size(args_text)
 
 
 def _infer_target_batch_size(args_text: str, requested: Any = None) -> int | None:
@@ -259,7 +300,7 @@ def build_failure_card(
     elif not ctx["can_restart"]:
         current_bs = ctx["current_bs"]
         if current_bs is None:
-            note = "命令中未检测到 --batch-size，无法自动降参，请人工排查。"
+            note = "命令中未检测到受支持的批大小参数（如 --batch-size / --batch_size / --per_device_train_batch_size），无法自动降参，请人工排查。"
         elif current_bs <= 1:
             note = "batch-size 已为 1，无法继续降低，请人工排查。"
         else:
@@ -414,11 +455,7 @@ def _send_interactive_card(open_id: str, card: dict) -> bool:
         )
         .build()
     )
-    response = _build_client().im.v1.message.create(request)
-    if not response.success():
-        logger.warning("Feishu card delivery failed code=%s", response.code)
-        return False
-    return True
+    return _send_message_with_retry(request, label="发送交互卡片")
 
 
 _MONITOR_MESSAGES = {

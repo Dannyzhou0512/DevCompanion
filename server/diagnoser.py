@@ -23,8 +23,19 @@ ALLOWED_ERROR_TYPES = {
 }
 ALLOWED_ACTIONS = {"restart_lower_bs", "manual_check", "ignore"}
 
-_BATCH_SIZE_EQ_RE = re.compile(r"--batch-size=(\d+)")
-_BATCH_SIZE_SPACE_RE = re.compile(r"--batch-size\s+(\d+)")
+BATCH_SIZE_FLAGS = (
+    "--batch-size",
+    "--batch_size",
+    "--per-device-train-batch-size",
+    "--per_device_train_batch_size",
+    "--micro-batch-size",
+    "--micro_batch_size",
+)
+_BATCH_SIZE_RE = re.compile(
+    r"(?:^|\s)("
+    + "|".join(re.escape(flag) for flag in BATCH_SIZE_FLAGS)
+    + r")(?:=|\s+)(\d+)(?=\s|$)"
+)
 _LLM_TIMEOUT_SEC = 8.0
 
 
@@ -32,18 +43,21 @@ def _is_valid_key(value: str) -> bool:
     return bool(value) and "请填写" not in value and value.strip() not in ("", "sk-")
 
 
-def extract_batch_size(args_text: str) -> int | None:
+def extract_batch_size_with_flag(args_text: str) -> tuple[str | None, int | None]:
     if not args_text:
-        return None
-    match = _BATCH_SIZE_EQ_RE.search(args_text)
+        return None, None
+    match = _BATCH_SIZE_RE.search(args_text)
     if not match:
-        match = _BATCH_SIZE_SPACE_RE.search(args_text)
-    if not match:
-        return None
+        return None, None
     try:
-        return int(match.group(1))
+        return match.group(1), int(match.group(2))
     except ValueError:
-        return None
+        return None, None
+
+
+def extract_batch_size(args_text: str) -> int | None:
+    _flag, value = extract_batch_size_with_flag(args_text)
+    return value
 
 
 def _scrub_for_llm(text: str) -> str:
@@ -68,7 +82,7 @@ def rule_based_diagnosis(
     text = tail_logs or ""
     lower = text.lower()
     failure = (failure_type or "").lower()
-    old_batch = extract_batch_size(args or "")
+    matched_flag, old_batch = extract_batch_size_with_flag(args or "")
 
     if failure == "hang" or "process_hang" in failure:
         return {
@@ -83,18 +97,19 @@ def rule_based_diagnosis(
     if "cuda out of memory" in lower or "outofmemoryerror" in lower or "cuda oom" in lower:
         if old_batch is not None and old_batch > 1:
             new_batch = max(1, old_batch // 2)
+            flag_label = matched_flag or "--batch-size"
             return {
                 "error_type": "CUDA_OOM",
-                "root_cause": f"显存不足（CUDA OOM），当前 batch-size={old_batch} 超出 GPU 可承载范围。",
-                "suggestion": f"将 --batch-size 从 {old_batch} 降至 {new_batch} 后重试，或开启梯度累积/混合精度训练。",
+                "root_cause": f"显存不足（CUDA OOM），当前 {flag_label}={old_batch} 超出 GPU 可承载范围。",
+                "suggestion": f"将 {flag_label} 从 {old_batch} 降至 {new_batch} 后重试，或开启梯度累积/混合精度训练。",
                 "recommended_action": "restart_lower_bs",
                 "recommended_batch_size": new_batch,
                 "source": "rule_fallback",
             }
         return {
             "error_type": "CUDA_OOM",
-            "root_cause": "显存不足（CUDA OOM），当前 batch-size 已无法继续降低或未显式指定。",
-            "suggestion": "请人工检查显存占用与模型规模，或补充显式 --batch-size 参数后重试。",
+            "root_cause": "显存不足（CUDA OOM），当前批大小参数已无法继续降低或未显式指定。",
+            "suggestion": "请人工检查显存占用与模型规模，或补充显式 --batch-size 等受支持的批大小参数后重试。",
             "recommended_action": "manual_check",
             "recommended_batch_size": None,
             "source": "rule_fallback",

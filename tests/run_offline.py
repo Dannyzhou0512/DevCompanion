@@ -84,13 +84,16 @@ def main():
 
     with patch("dotenv.load_dotenv", return_value=False):
         from server.redis_client import redis_client
-        from tests import (eval_devcompanion, eval_metrics, test_data_sentinel, test_hardening, test_run_monitor,
+        from tests import (eval_devcompanion, eval_metrics, test_client_onboarding, test_data_sentinel,
+                           test_hardening, test_round2_perf_compat, test_run_monitor, test_server_ops,
                            test_stage4_unit, test_stage5_unit)
 
         with patch.object(redis_client, "client", MemoryRedis()):
             results = [suite.main() for suite in (test_stage4_unit, test_stage5_unit, eval_devcompanion, eval_metrics)]
             suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromModule(module)
-                                       for module in (test_hardening, test_run_monitor, test_data_sentinel))
+                                       for module in (test_hardening, test_run_monitor, test_data_sentinel,
+                                                      test_client_onboarding, test_server_ops,
+                                                      test_round2_perf_compat))
             results.append(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
     loop.run_until_complete(loop.shutdown_asyncgens())
     loop.close()

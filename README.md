@@ -18,7 +18,7 @@ devcompanion run -- python train.py --batch-size 64
 ## 任务结束时会发生什么
 
 - **训练完成** · 在飞书看耗时、Git 短版本、最佳指标和最终指标。
-- **训练崩溃** · 收到脱敏告警，支持对符合条件的 CUDA OOM 降参重跑。
+- **训练崩溃** · 收到脱敏告警，支持对受支持批大小参数（`--batch-size`、`--batch_size`、`--per-device-train-batch-size`、`--per_device_train_batch_size`、`--micro-batch-size`、`--micro_batch_size`）的 CUDA OOM 降参重跑。
 - **疑似假死** · 日志静默且进程持续低活跃时先提醒，可继续等待或强行重启。
 - **下载或清洗** · 收到结果和文件摘要，符合校验条件的下载可续传，清洗失败可重跑。
 
@@ -28,20 +28,38 @@ devcompanion run -- python train.py --batch-size 64
 
 1. 向管理员领取网关地址、本人专用的 API Token 和团队机器人入口。
 2. 在飞书**私聊**机器人，发送 `bind <你的API Token>`（换成本人的 Token，去掉尖括号），再发送 `ping` 确认回复中的账号名。
-3. 在实际运行训练的机器上安装客户端，用同一个 Token 运行下面的测试命令。
+3. 在训练机安装客户端并完成一次性登录与自检：
+
+```sh
+python -m pip install -U devcompanion-client
+devcompanion login
+devcompanion doctor --test-card
+```
+
+`devcompanion login` 会交互式提示输入网关地址和 API Token（输入隐藏），校验通过后保存到本机用户级配置（POSIX 权限 `0600`）。之后在任意目录、新开任何终端都可直接运行，无需重复设置环境变量。需要退出本机登录可执行 `devcompanion logout`。
+
+确认 `devcompanion doctor --test-card` 全部通过且手机收到测试通知后，即可直接包装训练命令：
+
+```sh
+devcompanion run -- python -c "print('DevCompanion smoke test')"
+```
+
+<details>
+<summary>使用临时环境变量或当前目录 .env（可选）</summary>
+
+配置读取优先级固定为：**进程环境变量 > 当前目录 `.env` > 用户级配置文件 > 默认值**。如果希望仅在当前 PowerShell 窗口临时生效，可按以下方式设置环境变量：
 
 ```powershell
-python -m pip install -U devcompanion-client
 $env:DC_SERVER_URL = 'https://devcompanion.example.org'
 $dcSecret = Read-Host 'DevCompanion API Token' -AsSecureString
 $env:DC_API_TOKEN = ([System.Net.NetworkCredential]::new('', $dcSecret)).Password
 $dcSecret.Dispose()
 Remove-Variable dcSecret
-
-devcompanion run -- python -c "print('DevCompanion smoke test')"
 ```
 
-把示例地址换成管理员提供的网关地址。环境变量仅对当前 PowerShell 窗口及其子进程生效。先运行测试命令，确认自己收到飞书成功卡片，再启动正式训练。清理当前窗口的 Token 可执行 `Remove-Item Env:DC_API_TOKEN`。
+清理当前窗口的 Token 可执行 `Remove-Item Env:DC_API_TOKEN`。
+
+</details>
 
 保持客户端进程运行，才能接收飞书处置指令。使用仓库源码时，可从仓库根目录执行 `python -m client.cli run -- python tests/mock_success.py` 验证成功喜报。新版运行中卡片操作需要客户端和服务端都支持对应协议，建议同步升级。
 
@@ -60,9 +78,12 @@ devcompanion data-status '终端显示的任务 ID'
 
 | 命令或参数 | 含义与默认值 |
 | --- | --- |
+| `devcompanion login [--server-url 地址] [--agent-name 名称]` | 交互式登录并校验连通性与 Token，通过后保存到用户级配置文件。 |
+| `devcompanion logout` | 清除本机用户级登录配置。 |
+| `devcompanion doctor [--test-card]` | 逐项自检本地配置、网关连通性、Token 鉴权和飞书绑定；加 `--test-card` 发送测试通知。 |
 | `devcompanion run [选项] -- <命令及参数>` | 在本机运行并监控子进程。`--` 后是原始 argv。 |
 | `devcompanion data-status <任务 ID>` | 只读查看本地下载恢复记录，无需连接网关或设置 Token。 |
-| `-h` / `--help` | 主命令、`run` 和 `data-status` 均支持，无需 Token。 |
+| `-h` / `--help` | 主命令及所有子命令均支持，无需 Token。 |
 | `--task-type {train,download,preprocess}` | 默认 `train`。 |
 | `--data-path <路径>` | 默认未设置，可指定数据任务的输出文件或目录。远程续传时须与显式输出文件匹配。 |
 | `--hang-timeout <秒>` | 静默阈值，默认取 `DC_HANG_TIMEOUT` 或 120 秒。可用正小数。 |
@@ -75,12 +96,13 @@ devcompanion data-status '终端显示的任务 ID'
 <details>
 <summary>客户端环境变量</summary>
 
-客户端读取当前工作目录的 `.env`，已设置的进程环境变量优先。
+客户端按 **进程环境变量 > 当前目录 `.env` > 用户级配置文件 > 默认值** 读取配置。
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `DC_SERVER_URL` | `http://127.0.0.1:8000` | 网关地址。远程部署时使用训练机可达的地址。 |
-| `DC_API_TOKEN` | 必填 | 管理员分配的 Token，只接受可见 ASCII 字符且不能含空白。 |
+| `DC_API_TOKEN` | 必填（或通过 `login` 保存） | 管理员分配的 Token，只接受可见 ASCII 字符且不能含空白。 |
+| `DC_CONFIG_PATH` | 用户级目录 | 覆盖用户级配置文件路径。Windows 默认 `%APPDATA%/devcompanion/config.json`，POSIX 默认 `$XDG_CONFIG_HOME/devcompanion/config.json` 或 `~/.config/devcompanion/config.json`。 |
 | `DC_AGENT_NAME` | 主机名 | Agent 的显示名称。 |
 | `DC_HANG_TIMEOUT` | 120 秒 | 日志静默阈值，CLI 优先。 |
 | `DC_ACTIVITY_INTERVAL` | 5 秒 | 两次采样间隔，采样耗时另计，上限 60 秒。 |
@@ -96,27 +118,33 @@ devcompanion data-status '终端显示的任务 ID'
 
 ## 服务端部署
 
-以下命令从仓库根目录执行。Docker Compose 启动 PostgreSQL 和 Redis。网关、飞书 Worker 和 Outbox Worker 分别作为 Python 进程运行。等数据库和 Redis 就绪后再初始化。
+以下命令从仓库根目录执行。推荐直接用向导生成 `.env`，再通过全栈 Docker Compose 一键拉起 PostgreSQL、Redis、FastAPI 网关、飞书 Worker 和 Outbox Worker。
 
-### 1. 配置并初始化
+### 1. 生成配置并一键启动
 
-参考 [`.env.example`](.env.example) 填写自己的数据库密码、飞书应用凭据和多维表格标识。首次部署可用 `Copy-Item .env.example .env` 创建配置文件，已有部署沿用自己的配置。将 `.env` 留在本机。
+```sh
+python -m server.setup
+docker compose --profile full up -d --build
+docker compose --profile full ps
+```
 
-正式部署可以用以下命令初始化数据表。
+`python -m server.setup` 会自动生成强随机数据库与 Redis 密码，只必问 **飞书 App ID 和 App Secret**（多维表格与大模型均可回车跳过，后续随时补充）。若根目录已有 `.env`，向导默认拒绝静默覆盖。
+
+`gateway` 容器启动时会自动幂等初始化数据表并暴露 `/health` 检查；网关、飞书 Worker 和 Outbox Worker 均已配置 `restart: unless-stopped`。
+
+<details>
+<summary>本地源码调试模式（仅容器跑数据库和 Redis）</summary>
+
+如果需要在宿主机直接运行 Python 进程做开发调试，执行默认 `docker compose up -d` 仅启动 PostgreSQL 与 Redis，再分别启动三个服务：
 
 ```powershell
 docker compose up -d
-docker compose ps
 python -m pip install -r requirements.txt -r server/requirements.txt
 python -m server.init_db
 python -m server.test_infra
 ```
 
-单人演示时可改用 `python -m server.init_db --create-demo-users` 创建 `alice` 和 `bob`。初始化终端只在首次创建时显示这两个账号的 Token，再次运行会跳过已有账号。正式组员按[团队成员开户](#团队成员开户)单独发放账号。
-
-### 2. 启动服务并绑定飞书
-
-在三个独立终端分别执行以下命令。
+在三个独立终端分别执行：
 
 ```powershell
 python -m uvicorn server.main:app --host 127.0.0.1 --port 8000
@@ -124,11 +152,11 @@ python -m server.feishu_worker
 python -m server.outbox_worker
 ```
 
-`127.0.0.1` 适合同机试用。远程训练机应连接可达的内网网关或 HTTPS 反向代理。也可运行 [PowerShell 5.1 启动脚本](scripts/start_dev.ps1)，加入 `-NoLaunch` 仅打印启动命令。
+也可运行 [PowerShell 5.1 启动脚本](scripts/start_dev.ps1)，加入 `-NoLaunch` 仅打印启动命令。单人演示时可用 `python -m server.init_db --create-demo-users` 创建演示账号。
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start_dev.ps1 -NoLaunch
-```
+</details>
+
+### 2. 配置飞书自建应用
 
 在飞书开放平台创建自建应用、启用机器人并发布应用版本。使用者在机器人私聊中发送 `bind <你的API Token>`，再用 `ping` 确认。部署者还需完成下列权限和订阅配置。
 
@@ -184,51 +212,28 @@ Invoke-RestMethod -Uri 'https://devcompanion.example.org/health' -TimeoutSec 10
 
 ### 2. 给每位成员创建账号
 
-管理员用下面的 PowerShell 脚本为每位组员创建独立账号。执行前先完成数据库初始化，确认当前环境指向团队实例。脚本每次创建一人，重名时直接停止。
+管理员在服务端直接运行成员管理命令（Docker 全栈部署时可通过 `docker compose --profile full exec gateway ...` 执行）：
 
-<details>
-<summary>展开 PowerShell 开户命令</summary>
-
-在**服务端的仓库根目录**，使用与网关相同的 Python 环境和数据库配置。脚本只在创建成功时输出 Token，请在没有录屏或终端日志采集的私有终端执行。
-
-```powershell
-$dcMemberUsername = Read-Host 'New member username'
-@'
-import re
-import sys
-from secrets import token_urlsafe
-
-from sqlalchemy import select
-
-from server.auth import hash_api_token
-from server.db import SessionLocal
-from server.models import User
-
-username = sys.argv[1] if len(sys.argv) == 2 else ""
-if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", username):
-    raise SystemExit("Use 1-64 letters, digits, dots, underscores or hyphens.")
-
-with SessionLocal() as db:
-    if db.scalar(select(User.id).where(User.username == username)) is not None:
-        raise SystemExit("Username already exists.")
-    token = token_urlsafe(32)
-    db.add(User(username=username, api_token_hash=hash_api_token(token), is_active=True))
-    db.commit()
-
-print("Account created. Copy this API Token now and share it privately:")
-print(token)
-'@ | python -c "import sys; exec(sys.stdin.read())" $dcMemberUsername
+```sh
+python -m server.manage_users create <用户名> --server-url https://devcompanion.example.org
 ```
 
-</details>
+命令仅在创建成功时显示一次 API Token，并同时输出一段不含明文 Token 的 3 步接入指引。请通过团队认可的安全渠道将 Token 单独发给本人。常用维护命令：
 
-数据库只存 Token 哈希，无法查询回原值。请通过团队认可的安全渠道把 Token 发给本人。停用成员时，可由数据库管理员将对应账号的 `users.is_active` 设为 `false`，阻止后续客户端认证和卡片操作。已经启动的训练会继续在成员机器上运行。
+```sh
+python -m server.manage_users list              # 查看账号启用状态与飞书绑定状态（不显示哈希与 open_id）
+python -m server.manage_users disable <用户名>  # 停用账号，阻止后续客户端认证和卡片操作
+python -m server.manage_users enable <用户名>   # 重新启用账号
+python -m server.manage_users rotate <用户名>   # 轮换 Token，旧 Token 立即失效
+```
+
+数据库只存 Token 哈希，无法查询回原值。停用账号后，成员机器上已经启动的训练进程不会被强行中断。
 
 ### 3. 发放接入信息并验收
 
-1. 管理员单独发给组员网关地址、本人账号名、API Token 和机器人入口。需要看实验台账时，另外在飞书多维表格里给组员授权。
-2. 组员按[快速开始](#快速开始)安装客户端，在机器人私聊完成 `bind` 和 `ping`，然后在训练机设置环境变量。
-3. 组员运行 `devcompanion run -- python -c "print('DevCompanion smoke test')"`，确认任务正常结束且自己的飞书收到成功卡片。若 `/health` 正常但未收到卡片，重点检查应用可用范围、绑定结果和飞书 Worker。
+1. 管理员把网关地址、本人 API Token、机器人入口及上一步输出的 3 步指引发给组员。需要看实验台账时，另外在飞书多维表格里给组员授权。
+2. 组员按[快速开始](#快速开始)执行 `devcompanion login`、在飞书私聊完成 `bind`，再运行 `devcompanion doctor --test-card` 验证配置与手机收通知。
+3. 组员运行 `devcompanion run -- python -c "print('DevCompanion smoke test')"`，确认任务正常结束且手机收到成功卡片。
 
 ## 系统架构
 
@@ -286,10 +291,10 @@ print(token)
 
 ## 已知限制与路线图
 
-**v1.1.0 的使用边界**
+**v1.2.0 的使用边界**
 
 - 有 `.aria2` 控制文件时需本机手动续传。保留分片和控制文件，核对源标识与长度后，再执行原 `aria2c -c` 命令。
-- Windows 上 `nvidia-smi pmon` 无法可靠按 PID 归因时，可能持续报告 `shared_unknown`。训练任务默认保守等待，真实空转可能不会触发通知。Windows CIM 采样耗时待优化。Linux GPU 归因和原生 `aria2c` 中断恢复待真机补测。
+- Windows 上 `nvidia-smi pmon` 无法可靠按 PID 归因时，可能持续报告 `shared_unknown`。训练任务默认保守等待，真实空转可能不会触发通知。Windows 进程树 CPU 采样已切至原生 Win32 `ctypes` API（macOS 提供轻量 `ps` 兜底）；Linux GPU 归因和原生 `aria2c` 中断恢复仍待真机补测。
 - 数据任务运行中出现静默告警时只提醒。退出后客户端最多等待 10 分钟接收处置。原终端关闭后，可用 `data-status` 查看本地恢复摘要。
 - 重跑前检查累计重试预算。默认 60 秒健康窗内再次崩溃会快速熔断，客户端退出 `3`。窗内正常完结，或活满窗口且有进展，视为恢复。无进展时转人工，保留仍运行的进程。
 
@@ -311,8 +316,7 @@ print(token)
 
 **后续计划**
 
-- Windows CIM 采样减负，补齐 Linux GPU 与原生 `aria2c` 真机覆盖。
-- 服务端 Dockerfile 与全栈 Compose。
+- 补齐 Linux GPU 与原生 `aria2c` 真机覆盖。
 - 飞书离线补发与防打扰状态机。
 - 30 组综合基准、50 组脱敏回填样本、24 小时挂机数据及小范围试用记录。
 

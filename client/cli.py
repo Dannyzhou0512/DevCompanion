@@ -4,6 +4,7 @@
 from dataclasses import replace
 from pathlib import Path
 
+import getpass
 import os
 import math
 import shlex
@@ -17,7 +18,16 @@ import httpx
 from . import data_sentinel, watcher
 from .monitor import MonitorSettings, RunMonitor, positive
 from .metrics import extract_hyperparameters
-from .config import ClientConfig, load_config
+from .config import (
+    ClientConfig,
+    SOURCE_LABELS,
+    delete_user_config,
+    load_config,
+    normalize_server_url,
+    resolve_config,
+    save_user_config,
+    validate_token,
+)
 from .sanitizer import (
     sanitize_args_with_count,
     sanitize_text,
@@ -71,18 +81,30 @@ def _get_git_commit() -> str:
     return "unknown"
 
 
+BATCH_SIZE_FLAGS = (
+    "--batch-size",
+    "--batch_size",
+    "--per-device-train-batch-size",
+    "--per_device_train_batch_size",
+    "--micro-batch-size",
+    "--micro_batch_size",
+)
+_BATCH_SIZE_FLAG_SET = frozenset(BATCH_SIZE_FLAGS)
+
+
 def rewrite_batch_size(
     cmd_list: list[str],
     target_batch_size: int | None = None,
 ) -> tuple[list[str], int | None, int | None]:
-    """重写命令中的 --batch-size，返回 (新命令, 旧值, 新值)。"""
+    """按白名单重写命令中的批大小参数，保持原参数名不变，返回 (新命令, 旧值, 新值)。"""
     new_cmd = list(cmd_list)
     old_value: int | None = None
     index = -1
     style = ""
+    matched_flag = ""
 
     for i, arg in enumerate(new_cmd):
-        if arg == "--batch-size":
+        if arg in _BATCH_SIZE_FLAG_SET:
             if i + 1 >= len(new_cmd):
                 return new_cmd, None, None
             try:
@@ -91,15 +113,19 @@ def rewrite_batch_size(
                 return new_cmd, None, None
             index = i
             style = "space"
+            matched_flag = arg
             break
-        if arg.startswith("--batch-size="):
-            try:
-                old_value = int(arg.split("=", 1)[1])
-            except (TypeError, ValueError):
-                return new_cmd, None, None
-            index = i
-            style = "eq"
-            break
+        if "=" in arg:
+            flag, raw_val = arg.split("=", 1)
+            if flag in _BATCH_SIZE_FLAG_SET:
+                try:
+                    old_value = int(raw_val)
+                except (TypeError, ValueError):
+                    return new_cmd, None, None
+                index = i
+                style = "eq"
+                matched_flag = flag
+                break
 
     if old_value is None or index < 0:
         return new_cmd, None, None
@@ -119,7 +145,7 @@ def rewrite_batch_size(
     if style == "space":
         new_cmd[index + 1] = str(new_value)
     else:
-        new_cmd[index] = f"--batch-size={new_value}"
+        new_cmd[index] = f"{matched_flag}={new_value}"
     return new_cmd, old_value, new_value
 
 
@@ -365,6 +391,301 @@ def _run_monitor(http, cfg, agent_id, task_id, settings, *, restarted, negotiate
     )
 
 
+def _parse_login_args(args: list[str]) -> tuple[str | None, str | None]:
+    server_url: str | None = None
+    agent_name: str | None = None
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--server-url":
+            if i + 1 >= len(args):
+                raise ValueError("--server-url 缺少参数值")
+            server_url = args[i + 1]
+            i += 2
+            continue
+        if token.startswith("--server-url="):
+            server_url = token.split("=", 1)[1]
+            i += 1
+            continue
+        if token == "--agent-name":
+            if i + 1 >= len(args):
+                raise ValueError("--agent-name 缺少参数值")
+            agent_name = args[i + 1]
+            i += 2
+            continue
+        if token.startswith("--agent-name="):
+            agent_name = token.split("=", 1)[1]
+            i += 1
+            continue
+        raise ValueError(f"不支持的参数：{token}")
+    return server_url, agent_name
+
+
+def _cmd_login(args: list[str]) -> int:
+    login_usage = (
+        "用法：devcompanion login [--server-url 地址] [--agent-name 名称]（别名：dc login）\n"
+        "交互式输入网关地址和 API Token，校验通过后保存到本机用户配置。"
+    )
+    if any(flag in ("-h", "--help") for flag in args):
+        print(login_usage, flush=True)
+        return 0
+    try:
+        server_url_arg, agent_name_arg = _parse_login_args(args)
+    except ValueError as exc:
+        print(f"[client] 参数错误：{exc}\n{login_usage}", flush=True)
+        return 2
+
+    existing = resolve_config(require_token=False)
+    default_url = existing.config.server_url
+
+    if server_url_arg is not None:
+        server_url = normalize_server_url(server_url_arg)
+    else:
+        try:
+            entered_url = input(f"网关地址 [{default_url}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[client] 已取消登录。", flush=True)
+            return 1
+        server_url = normalize_server_url(entered_url or default_url)
+
+    try:
+        token = getpass.getpass("API Token（输入已隐藏）: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\n[client] 已取消登录。", flush=True)
+        return 1
+
+    if not validate_token(token):
+        print(
+            "[错误] DC_API_TOKEN 格式无效。请检查是否混入非 ASCII 字符、空白或控制字符，"
+            "并确认只复制了 Token 本身。",
+            flush=True,
+        )
+        return 1
+
+    headers = {"Authorization": f"Bearer {token}"}
+    with httpx.Client(timeout=10.0) as http:
+        try:
+            health_resp = http.get(f"{server_url}/health")
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[client] 无法连接网关（{server_url}）：{type(exc).__name__}。"
+                "请确认服务端已启动且当前机器可访问该地址。",
+                flush=True,
+            )
+            return 1
+        try:
+            health_data = health_resp.json()
+        except Exception:  # noqa: BLE001
+            health_data = {}
+        if health_resp.status_code != 200 or health_data.get("status") != "ok":
+            print(
+                f"[client] 网关健康检查未通过（HTTP {health_resp.status_code}）。"
+                "请联系管理员检查服务端 PostgreSQL 与 Redis 状态。",
+                flush=True,
+            )
+            return 1
+
+        try:
+            whoami_resp = http.get(f"{server_url}/api/v1/auth/whoami", headers=headers)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[client] 校验 API Token 失败：{type(exc).__name__}", flush=True)
+            return 1
+        if whoami_resp.status_code in (401, 403):
+            print(
+                "[client] API Token 无效或账号已停用。请向管理员核对 Token 后重试。",
+                flush=True,
+            )
+            return 1
+        if whoami_resp.status_code >= 400:
+            _print_error("校验身份失败", whoami_resp)
+            return 1
+        try:
+            whoami = whoami_resp.json()
+        except Exception:  # noqa: BLE001
+            whoami = {}
+
+    agent_name = (
+        agent_name_arg.strip()
+        if agent_name_arg is not None
+        else (existing.config.agent_name if existing.agent_name_source == "user_config" else "")
+    )
+    saved_path = save_user_config(server_url, token, agent_name=agent_name)
+    username = sanitize_text(str(whoami.get("username") or "unknown"))
+    print(f"[client] 登录成功！当前账号：{username}", flush=True)
+    print(f"[client] 配置已保存到：{saved_path}", flush=True)
+    if not whoami.get("feishu_bound"):
+        print(
+            "[client] 下一步：请打开飞书私聊团队机器人，发送 `bind <你的API Token>`"
+            "（替换为本人的 Token，去掉尖括号），完成后运行 `devcompanion doctor` 确认。",
+            flush=True,
+        )
+    else:
+        print("[client] 飞书账号已绑定，运行 `devcompanion doctor` 或直接开始训练即可。", flush=True)
+    return 0
+
+
+def _cmd_logout(args: list[str]) -> int:
+    logout_usage = (
+        "用法：devcompanion logout（别名：dc logout）\n"
+        "清除本机用户级登录配置。"
+    )
+    if any(flag in ("-h", "--help") for flag in args):
+        print(logout_usage, flush=True)
+        return 0
+    if args:
+        print(f"[client] 参数错误：不支持的参数 {args[0]}\n{logout_usage}", flush=True)
+        return 2
+    deleted, path = delete_user_config()
+    if deleted:
+        print(f"[client] 已清除本地登录配置：{path}", flush=True)
+    else:
+        print(f"[client] 未找到本地登录配置（{path}），无需清理。", flush=True)
+    return 0
+
+
+def _cmd_doctor(args: list[str]) -> int:
+    doctor_usage = (
+        "用法：devcompanion doctor [--test-card]（别名：dc doctor）\n"
+        "检查本地配置、网关连通性、Token 鉴权和飞书绑定状态；加 --test-card 发送测试通知。"
+    )
+    if any(flag in ("-h", "--help") for flag in args):
+        print(doctor_usage, flush=True)
+        return 0
+    test_card = False
+    for token in args:
+        if token == "--test-card":
+            test_card = True
+        else:
+            print(f"[client] 参数错误：不支持的参数 {token}\n{doctor_usage}", flush=True)
+            return 2
+
+    resolved = resolve_config(require_token=False)
+    cfg = resolved.config
+    server_src = SOURCE_LABELS.get(resolved.server_url_source, resolved.server_url_source)
+    token_src = SOURCE_LABELS.get(resolved.token_source, resolved.token_source)
+
+    if not cfg.api_token:
+        print(
+            f"[FAIL] 本地配置：未找到 DC_API_TOKEN（网关 {cfg.server_url}，来源：{server_src}）。\n"
+            "       修复：运行 `devcompanion login` 完成登录。",
+            flush=True,
+        )
+        return 1
+    if not resolved.token_valid:
+        print(
+            f"[FAIL] 本地配置：DC_API_TOKEN 格式无效（来源：{token_src}，仅允许可见 ASCII 字符且不含空白）。\n"
+            "       修复：重新运行 `devcompanion login`，确认只粘贴 Token 本身。",
+            flush=True,
+        )
+        return 1
+    print(
+        f"[OK]   本地配置：Token 已设置（已脱敏，来源：{token_src}），网关 {cfg.server_url}（来源：{server_src}）",
+        flush=True,
+    )
+
+    headers = _headers(cfg)
+    with httpx.Client(timeout=10.0) as http:
+        try:
+            health_resp = http.get(f"{cfg.server_url}/health")
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[FAIL] 网关连通性：无法连接 {cfg.server_url}（{type(exc).__name__}）。\n"
+                "       修复：确认服务端已启动且当前训练机可访问该网关地址。",
+                flush=True,
+            )
+            return 1
+        try:
+            health_data = health_resp.json()
+        except Exception:  # noqa: BLE001
+            health_data = {}
+        if health_resp.status_code != 200 or health_data.get("status") != "ok":
+            print(
+                f"[FAIL] 网关连通性：服务状态异常（HTTP {health_resp.status_code}）。\n"
+                "       修复：联系管理员检查服务端 PostgreSQL 与 Redis 状态。",
+                flush=True,
+            )
+            return 1
+        print(f"[OK]   网关连通性：正常（{cfg.server_url}）", flush=True)
+
+        try:
+            whoami_resp = http.get(f"{cfg.server_url}/api/v1/auth/whoami", headers=headers)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[FAIL] 身份鉴权：请求失败（{type(exc).__name__}）。\n"
+                "       修复：检查网络连接后重试。",
+                flush=True,
+            )
+            return 1
+        if whoami_resp.status_code in (401, 403):
+            print(
+                "[FAIL] 身份鉴权：Token 无效或账号已停用。\n"
+                "       修复：联系管理员核对 Token，再运行 `devcompanion login`。",
+                flush=True,
+            )
+            return 1
+        if whoami_resp.status_code >= 400:
+            print(
+                f"[FAIL] 身份鉴权：服务端返回 HTTP {whoami_resp.status_code}。\n"
+                "       修复：确认服务端已升级到支持 `/api/v1/auth/whoami` 的版本。",
+                flush=True,
+            )
+            return 1
+        try:
+            whoami = whoami_resp.json()
+        except Exception:  # noqa: BLE001
+            whoami = {}
+        username = sanitize_text(str(whoami.get("username") or "unknown"))
+        version = sanitize_text(str(whoami.get("server_version") or "unknown"))
+        print(f"[OK]   身份鉴权：账号 {username}（服务端版本 {version}）", flush=True)
+
+        feishu_bound = bool(whoami.get("feishu_bound"))
+        if feishu_bound:
+            print("[OK]   飞书绑定：已绑定飞书账号", flush=True)
+        else:
+            print(
+                "[WARN] 飞书绑定：尚未绑定飞书账号。\n"
+                "       修复：在飞书私聊团队机器人发送 `bind <你的API Token>`，完成后重跑 `devcompanion doctor`。",
+                flush=True,
+            )
+
+        if whoami.get("bitable_configured") is False:
+            print("[WARN] 多维表格：服务端暂未配置多维表格归档（不影响飞书告警）。", flush=True)
+
+        if test_card:
+            try:
+                card_resp = http.post(f"{cfg.server_url}/api/v1/auth/test_card", headers=headers)
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[FAIL] 测试通知：请求失败（{type(exc).__name__}）。\n"
+                    "       修复：检查网关网络连接后重试。",
+                    flush=True,
+                )
+                return 1
+            if card_resp.status_code >= 400:
+                print(
+                    f"[FAIL] 测试通知：服务端返回 HTTP {card_resp.status_code}。\n"
+                    "       修复：确认服务端版本支持 `/api/v1/auth/test_card`。",
+                    flush=True,
+                )
+                return 1
+            try:
+                card_data = card_resp.json()
+            except Exception:  # noqa: BLE001
+                card_data = {}
+            msg = sanitize_text(str(card_data.get("message") or ""))
+            if card_data.get("sent"):
+                print(f"[OK]   测试通知：{msg or '已发送测试消息，请查收飞书。'}", flush=True)
+            else:
+                print(
+                    f"[FAIL] 测试通知：{msg or '发送失败。'}\n"
+                    "       修复：确认已完成飞书 `bind` 且服务端飞书应用凭据有效。",
+                    flush=True,
+                )
+                return 1
+
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
@@ -374,11 +695,20 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     usage = ("用法：devcompanion run [--task-type {train,download,preprocess}] [--data-path 路径] "
              "[--hang-timeout 秒] [--health-window 秒] -- <子命令及参数>\n"
+             "      devcompanion login [--server-url 地址] [--agent-name 名称]\n"
+             "      devcompanion logout\n"
+             "      devcompanion doctor [--test-card]\n"
              "      devcompanion data-status <任务 ID>\n"
-             "别名：dc run、dc data-status")
+             "别名：dc run、dc login、dc logout、dc doctor、dc data-status")
     if not args or args[0] in ("-h", "--help") or args[:2] in (["run", "-h"], ["run", "--help"]):
         print(usage, flush=True)
         return 0
+    if args[0] == "login":
+        return _cmd_login(args[1:])
+    if args[0] == "logout":
+        return _cmd_logout(args[1:])
+    if args[0] == "doctor":
+        return _cmd_doctor(args[1:])
     if args[:2] in (["data-status", "-h"], ["data-status", "--help"]):
         print("用法：devcompanion data-status <任务 ID>（别名：dc data-status）\n"
               "只读查看本地下载状态。请在本机核验源文件和分片，再手动恢复。", flush=True)

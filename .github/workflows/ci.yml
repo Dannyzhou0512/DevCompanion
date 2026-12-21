@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  verify:
+    name: Offline tests & client wheel smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip build
+          python -m pip install -r requirements.txt -r server/requirements.txt
+
+      - name: Compile all Python sources
+        run: |
+          python -m py_compile $(find client server tests hatch_build.py -name "*.py" | sort)
+
+      - name: Verify client zero-server-dependency isolation
+        run: |
+          python - <<'PY'
+          import ast, sys
+          from pathlib import Path
+
+          allowed = sys.stdlib_module_names | {"httpx", "dotenv", "__future__"}
+          bad = []
+          for path in sorted(Path("client").rglob("*.py")):
+              for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                  names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+                  if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                      names = [node.module]
+                  bad.extend((str(path), node.lineno, name) for name in names if name.split(".")[0] not in allowed)
+          print(f"forbidden_imports={bad}")
+          sys.exit(bool(bad))
+          PY
+
+      - name: Run offline test & benchmark suite
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: "1"
+        run: python -B -m tests.run_offline
+
+      - name: Build client distributions
+        run: python -m build
+
+      - name: Clean venv wheel install & CLI help smoke
+        run: |
+          python - <<'PY'
+          import os, subprocess, sys, tempfile
+          from pathlib import Path
+
+          wheel = sorted(Path("dist").resolve().glob("devcompanion_client-*.whl"))[-1]
+          env = os.environ.copy()
+          env.pop("DC_API_TOKEN", None)
+          with tempfile.TemporaryDirectory(prefix="dc-ci-venv-") as work:
+              venv_dir = Path(work) / "venv"
+              subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+              py = venv_dir / "bin" / "python"
+              subprocess.run([str(py), "-m", "pip", "install", "--quiet", str(wheel)], check=True)
+              exe = str(venv_dir / "bin" / "devcompanion")
+              for args in (["--help"], ["login", "--help"], ["doctor", "--help"], ["logout", "--help"], ["run", "--help"]):
+                  subprocess.run([exe, *args], cwd=work, env=env, check=True)
+          PY

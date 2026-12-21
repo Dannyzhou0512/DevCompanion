@@ -1,11 +1,31 @@
+x-server-env: &server-env
+  POSTGRES_USER: ${POSTGRES_USER:-dc_admin}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+  POSTGRES_DB: ${POSTGRES_DB:-devcompanion}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+  REDIS_DB: ${REDIS_DB:-0}
+  FEISHU_APP_ID: ${FEISHU_APP_ID:-}
+  FEISHU_APP_SECRET: ${FEISHU_APP_SECRET:-}
+  BITABLE_APP_TOKEN: ${BITABLE_APP_TOKEN:-}
+  BITABLE_TABLE_ID: ${BITABLE_TABLE_ID:-}
+  BITABLE_EXPERIMENT_COLUMNS: ${BITABLE_EXPERIMENT_COLUMNS:-0}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+  LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+  MAX_AUTO_RETRIES: ${MAX_AUTO_RETRIES:-2}
+
 services:
   postgres:
     image: postgres:16-alpine
     container_name: dc-postgres
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:-dc_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_DB: ${POSTGRES_DB:-devcompanion}
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -21,7 +41,7 @@ services:
     image: redis:7-alpine
     container_name: dc-redis
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     command: ["sh", "-c", "redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
     ports:
       - "${REDIS_PORT:-6379}:6379"
@@ -32,6 +52,55 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dc-gateway
+    profiles: ["full"]
+    environment: *server-env
+    ports:
+      - "${GATEWAY_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["sh", "-c", "python -m server.init_db && exec uvicorn server.main:app --host 0.0.0.0 --port 8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  feishu-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dc-feishu-worker
+    profiles: ["full"]
+    environment: *server-env
+    depends_on:
+      gateway:
+        condition: service_healthy
+    command: ["python", "-m", "server.feishu_worker"]
+    restart: unless-stopped
+
+  outbox-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dc-outbox-worker
+    profiles: ["full"]
+    environment: *server-env
+    depends_on:
+      gateway:
+        condition: service_healthy
+    command: ["python", "-m", "server.outbox_worker"]
     restart: unless-stopped
 
 volumes:

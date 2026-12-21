@@ -20,7 +20,7 @@ from server.bitable_sync import enqueue_task_archive
 from server.db import engine, get_db
 from server.diagnoser import diagnose_failure
 from server.experiment_results import clean_results
-from server.feishu_bot import send_data_card, send_failure_card, send_success_card
+from server.feishu_bot import send_data_card, send_failure_card, send_success_card, send_text_message
 from server.models import Agent, Task, TaskEvent, User, utcnow
 from server.redis_client import redis_client
 from server.sanitizer import sanitize_argv, sanitize_text
@@ -28,7 +28,7 @@ from server.task_state import active_incident, latest_payload, root_for_task, ta
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="DevCompanion Server", version="0.4.0")
+app = FastAPI(title="DevCompanion Server", version="1.2.0")
 
 MAX_REQUEST_BYTES = 512 * 1024
 
@@ -162,6 +162,10 @@ def _latest_diagnosis(db: Session, task_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _is_configured(value: str) -> bool:
+    return bool(value) and "请填写" not in value
+
+
 @app.get("/health")
 def health():
     postgres_status = "ok"
@@ -188,6 +192,43 @@ def health():
             "redis": redis_status,
         },
     )
+
+
+@app.get("/api/v1/auth/whoami")
+def auth_whoami(current_user: User = Depends(get_current_user)):
+    return {
+        "username": current_user.username,
+        "feishu_bound": bool((current_user.feishu_open_id or "").strip()),
+        "server_version": app.version,
+        "bitable_configured": (
+            _is_configured(server_config.BITABLE_APP_TOKEN)
+            and _is_configured(server_config.BITABLE_TABLE_ID)
+        ),
+    }
+
+
+@app.post("/api/v1/auth/test_card")
+def auth_test_card(current_user: User = Depends(get_current_user)):
+    open_id = (current_user.feishu_open_id or "").strip()
+    if not open_id:
+        return {
+            "sent": False,
+            "feishu_bound": False,
+            "message": "尚未绑定飞书账号，请在飞书私聊机器人发送 bind <你的API Token> 后重试。",
+        }
+    sent = send_text_message(
+        open_id,
+        f"DevCompanion 连接测试成功（账号：{current_user.username}）。",
+    )
+    return {
+        "sent": bool(sent),
+        "feishu_bound": True,
+        "message": (
+            "测试通知已发送到飞书，请查看手机消息。"
+            if sent
+            else "测试通知发送失败，请检查服务端飞书应用配置与网络。"
+        ),
+    }
 
 
 @app.post("/api/v1/agents/register")
