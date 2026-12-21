@@ -17,6 +17,8 @@ x-server-env: &server-env
   LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
   LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
   MAX_AUTO_RETRIES: ${MAX_AUTO_RETRIES:-2}
+  DC_ADMIN_TOKEN: ${DC_ADMIN_TOKEN:-}
+  DC_ADMIN_LOCAL_HOST_ONLY: ${DC_ADMIN_LOCAL_HOST_ONLY:-true}
 
 services:
   postgres:

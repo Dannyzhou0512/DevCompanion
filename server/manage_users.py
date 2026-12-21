@@ -2,21 +2,22 @@
 """团队成员账号管理 CLI：支持 create / list / disable / enable / rotate。"""
 
 import argparse
-import re
-import secrets
 import sys
 from typing import Callable
 
-from sqlalchemy import select
+from server.user_service import (
+    InvalidUsernameError,
+    USERNAME_RE,
+    UserAlreadyExistsError,
+    UserNotFoundError,
+    create_user,
+    list_users,
+    rotate_user_token,
+    set_user_active,
+    validate_username,
+)
 
-from server.auth import hash_api_token
-from server.models import User
-
-USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-
-
-def _validate_username(username: str) -> bool:
-    return bool(USERNAME_RE.fullmatch(username or ""))
+_validate_username = validate_username
 
 
 def _default_session_factory():
@@ -26,26 +27,15 @@ def _default_session_factory():
 
 
 def _cmd_create(session_factory: Callable, username: str, server_url: str) -> int:
-    if not _validate_username(username):
-        print(
-            "[manage_users] 用户名格式无效：仅支持 1-64 位字母、数字、点(.)、下划线(_)或短横线(-)。",
-            flush=True,
-        )
+    try:
+        with session_factory() as db:
+            _user, token = create_user(db, username)
+    except InvalidUsernameError as exc:
+        print(f"[manage_users] {exc}", flush=True)
         return 2
-    with session_factory() as db:
-        existing = db.scalar(select(User).where(User.username == username))
-        if existing is not None:
-            print(f"[manage_users] 用户名已存在：{username}", flush=True)
-            return 1
-        token = secrets.token_urlsafe(32)
-        db.add(
-            User(
-                username=username,
-                api_token_hash=hash_api_token(token),
-                is_active=True,
-            )
-        )
-        db.commit()
+    except UserAlreadyExistsError as exc:
+        print(f"[manage_users] {exc}", flush=True)
+        return 1
 
     url_display = (server_url or "").strip().rstrip("/") or "<管理员提供的网关地址>"
     login_cmd = (
@@ -66,41 +56,38 @@ def _cmd_create(session_factory: Callable, username: str, server_url: str) -> in
 
 def _cmd_list(session_factory: Callable) -> int:
     with session_factory() as db:
-        users = list(db.scalars(select(User).order_by(User.username)))
+        users = list_users(db)
     if not users:
         print("[manage_users] 当前暂无账号。", flush=True)
         return 0
     print(f"{'用户名':<24} {'状态':<8} {'飞书绑定'}", flush=True)
     print("-" * 46, flush=True)
     for user in users:
-        status = "启用" if user.is_active else "已停用"
-        bound = "已绑定" if bool((user.feishu_open_id or "").strip()) else "未绑定"
-        print(f"{user.username:<24} {status:<8} {bound}", flush=True)
+        status = "启用" if user["is_active"] else "已停用"
+        bound = "已绑定" if user["feishu_bound"] else "未绑定"
+        print(f"{user['username']:<24} {status:<8} {bound}", flush=True)
     return 0
 
 
 def _cmd_set_active(session_factory: Callable, username: str, active: bool) -> int:
-    with session_factory() as db:
-        user = db.scalar(select(User).where(User.username == username))
-        if user is None:
-            print(f"[manage_users] 找不到账号：{username}", flush=True)
-            return 1
-        user.is_active = active
-        db.commit()
+    try:
+        with session_factory() as db:
+            set_user_active(db, username, active)
+    except UserNotFoundError as exc:
+        print(f"[manage_users] {exc}", flush=True)
+        return 1
     label = "已启用" if active else "已停用"
     print(f"[manage_users] 账号 {username} {label}。", flush=True)
     return 0
 
 
 def _cmd_rotate(session_factory: Callable, username: str) -> int:
-    with session_factory() as db:
-        user = db.scalar(select(User).where(User.username == username))
-        if user is None:
-            print(f"[manage_users] 找不到账号：{username}", flush=True)
-            return 1
-        token = secrets.token_urlsafe(32)
-        user.api_token_hash = hash_api_token(token)
-        db.commit()
+    try:
+        with session_factory() as db:
+            _user, token = rotate_user_token(db, username)
+    except UserNotFoundError as exc:
+        print(f"[manage_users] {exc}", flush=True)
+        return 1
     print(f"[manage_users] 账号 {username} 的 API Token 已轮换，旧 Token 已失效。", flush=True)
     print("请立即复制下方新 Token 并私发给本人（仅显示这一次）：", flush=True)
     print(token, flush=True)

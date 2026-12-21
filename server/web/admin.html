@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DevCompanion · 管理员控制台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <div>
+        <h1 class="brand">DevCompanion 管理员控制台</h1>
+        <p class="subtitle">创建成员账号、一次性发放与轮换 API Token、启停成员权限。</p>
+      </div>
+      <nav class="nav-links">
+        <a href="/setup">接入向导</a>
+        <a href="/admin" class="active">管理控制台</a>
+      </nav>
+    </header>
+
+    <section class="card" id="login-card">
+      <h2>管理员登录</h2>
+      <p class="muted">管理员 Token 仅保存在当前页面 JavaScript 内存中，刷新或关闭页面即自动清空。</p>
+      <div class="field">
+        <label for="admin-token-input">DC_ADMIN_TOKEN</label>
+        <input id="admin-token-input" type="password" placeholder="输入服务端 .env 中配置的 DC_ADMIN_TOKEN" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="actions">
+        <button type="button" class="btn" id="btn-admin-login">登录管理控制台</button>
+      </div>
+      <div id="login-status" class="status-box hidden" aria-live="polite"></div>
+    </section>
+
+    <div id="admin-panel" class="hidden">
+      <section class="card">
+        <div class="actions" style="justify-content: space-between; margin-bottom: 14px;">
+          <h2 style="margin: 0;">创建成员并生成 Token</h2>
+          <div class="actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh">刷新列表</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-admin-logout">退出</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="public-gateway-url">对外网关地址（用于生成发给成员的引导消息）</label>
+            <input id="public-gateway-url" type="url" placeholder="例如：https://xxxx.cpolar.top" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="new-username">新成员用户名（1-64 位字母、数字、._-）</label>
+            <input id="new-username" type="text" placeholder="例如：zhangsan" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn" id="btn-create-user">创建成员并生成 Token</button>
+        </div>
+        <div id="create-status" class="status-box hidden" aria-live="polite"></div>
+      </section>
+
+      <section class="card">
+        <h2 style="margin: 0 0 12px;">成员列表</h2>
+        <div id="list-status" class="status-box hidden" aria-live="polite"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>用户名</th>
+                <th>账号状态</th>
+                <th>飞书绑定</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="users-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div id="token-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal">
+      <h3 id="modal-title">一次性 API Token</h3>
+      <div class="modal-warn">
+        重要提示：数据库仅保存 Token 哈希，关闭此弹窗后将<strong>无法再次查看</strong>。请立即复制并通过私聊或安全渠道发给对应成员。
+      </div>
+      <p class="muted" id="modal-user-meta"></p>
+      <div class="code-row">
+        <pre class="code-box" id="modal-token-value"></pre>
+      </div>
+      <div class="actions" style="margin-top: 14px;">
+        <button type="button" class="btn" id="btn-copy-token">复制 Token</button>
+        <button type="button" class="btn btn-secondary" id="btn-copy-guide">复制完整发给客户的引导消息</button>
+        <button type="button" class="btn btn-secondary" id="btn-close-modal">我已复制，关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script src="/static/admin.js" defer></script>
+</body>
+</html>

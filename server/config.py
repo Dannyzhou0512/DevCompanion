@@ -51,6 +51,15 @@ REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
 REDIS_DB = int(os.getenv("REDIS_DB", "0"))
 
+# Web 管理控制台安全配置（Fail-Closed：未配置 DC_ADMIN_TOKEN 时管理接口统一返回 503）
+DC_ADMIN_TOKEN = os.getenv("DC_ADMIN_TOKEN", "").strip()
+DC_ADMIN_LOCAL_HOST_ONLY = os.getenv("DC_ADMIN_LOCAL_HOST_ONLY", "true").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+
 # 运行常量
 AGENT_HEARTBEAT_TTL = 60
 EVENT_DEDUP_TTL = 86400

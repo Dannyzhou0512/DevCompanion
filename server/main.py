@@ -2,13 +2,16 @@
 """FastAPI 中心网关：健康检查、Agent/任务 API、智能诊断与飞书告警联动。"""
 
 import logging
+from pathlib import Path
+import secrets
 import shlex
 import time
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 from sqlalchemy import select, text
@@ -25,10 +28,23 @@ from server.models import Agent, Task, TaskEvent, User, utcnow
 from server.redis_client import redis_client
 from server.sanitizer import sanitize_argv, sanitize_text
 from server.task_state import active_incident, latest_payload, root_for_task, task_command
+from server.user_service import (
+    InvalidUsernameError,
+    UserAlreadyExistsError,
+    UserNotFoundError,
+    create_user as service_create_user,
+    list_users as service_list_users,
+    rotate_user_token as service_rotate_user_token,
+    set_user_active as service_set_user_active,
+)
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="DevCompanion Server", version="1.2.0")
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+if WEB_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
 MAX_REQUEST_BYTES = 512 * 1024
 
@@ -119,6 +135,161 @@ class ActionResultIn(BaseModel):
     detail: str | None = Field(default=None, max_length=4096)
     requested_at: str | None = Field(default=None, max_length=64)
     command_id: str | None = Field(default=None, max_length=64)
+
+
+class AdminCreateUserIn(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    server_url: str = Field(default="", max_length=512)
+
+
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _extract_hostname(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if not raw or "," in raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return ""
+        rest = raw[end + 1:]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return ""
+        return raw[1:end]
+    if ":" in raw:
+        host_part, port_part = raw.rsplit(":", 1)
+        if not port_part.isdigit():
+            return ""
+        return host_part
+    return raw
+
+
+def _is_local_host(host_header: str) -> bool:
+    return _extract_hostname(host_header) in _LOCAL_HOSTS
+
+
+def _require_local_admin_host(request: Request) -> None:
+    if not server_config.DC_ADMIN_LOCAL_HOST_ONLY:
+        return
+    host_header = request.headers.get("host", "")
+    forwarded_host = request.headers.get("x-forwarded-host", "").strip()
+    if not _is_local_host(host_header) or (forwarded_host and not _is_local_host(forwarded_host)):
+        raise HTTPException(
+            status_code=403,
+            detail="管理控制台仅允许本机访问（请通过 http://127.0.0.1 或 http://localhost 打开，禁止通过公网隧道域名访问）。",
+        )
+
+
+def _require_admin(
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+) -> None:
+    _require_local_admin_host(request)
+    expected = (server_config.DC_ADMIN_TOKEN or "").strip()
+    if not expected or "请填写" in expected:
+        raise HTTPException(
+            status_code=503,
+            detail="管理接口未启用：请先在服务端 .env 中配置 DC_ADMIN_TOKEN 并重启网关。",
+        )
+    candidate = ""
+    if x_admin_token and x_admin_token.strip():
+        candidate = x_admin_token.strip()
+    elif authorization and authorization.strip():
+        parts = authorization.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            candidate = parts[1].strip()
+    if not candidate or not secrets.compare_digest(candidate, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="管理员 Token 无效或缺失。",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def _web_page(filename: str) -> FileResponse:
+    path = WEB_DIR / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="页面资源不存在")
+    return FileResponse(path, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/setup", include_in_schema=False)
+def setup_page():
+    return _web_page("setup.html")
+
+
+@app.get("/admin", include_in_schema=False)
+def admin_page(_host_ok: None = Depends(_require_local_admin_host)):
+    return _web_page("admin.html")
+
+
+@app.get("/api/v1/admin/users")
+def admin_list_users(
+    _admin: None = Depends(_require_admin),
+    db: Session = Depends(get_db),
+):
+    return {"users": service_list_users(db)}
+
+
+@app.post("/api/v1/admin/users")
+def admin_create_user(
+    body: AdminCreateUserIn,
+    _admin: None = Depends(_require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        user, token = service_create_user(db, body.username.strip())
+    except InvalidUsernameError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except UserAlreadyExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "user": user,
+        "api_token": token,
+        "server_url": body.server_url.strip().rstrip("/"),
+    }
+
+
+@app.post("/api/v1/admin/users/{username}/rotate")
+def admin_rotate_user(
+    username: str,
+    _admin: None = Depends(_require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        user, token = service_rotate_user_token(db, username)
+    except UserNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"user": user, "api_token": token}
+
+
+@app.post("/api/v1/admin/users/{username}/disable")
+def admin_disable_user(
+    username: str,
+    _admin: None = Depends(_require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        user = service_set_user_active(db, username, False)
+    except UserNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"user": user}
+
+
+@app.post("/api/v1/admin/users/{username}/enable")
+def admin_enable_user(
+    username: str,
+    _admin: None = Depends(_require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        user = service_set_user_active(db, username, True)
+    except UserNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"user": user}
 
 
 def _get_owned_agent(db: Session, agent_id: str, user: User) -> Agent:
