@@ -1,0 +1,41 @@
+name: 问题反馈 (Bug Report)
+description: 反馈客户端、服务端或飞书交互中的异常问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 感谢反馈！请勿在日志或截图中粘贴真实的 API Token、飞书密钥或内网密码。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简述遇到了什么问题，以及预期行为是什么
+      placeholder: 例如：执行 devcompanion doctor --test-card 时报 ConnectTimeout...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 运行命令 ...
+        2. 在飞书点击 ...
+        3. 终端或网页出现 ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: 运行环境
+      placeholder: |
+        - 操作系统：Windows 11 / Ubuntu 22.04 / macOS ...
+        - Python 版本：3.12
+        - devcompanion-client 版本：1.3.0
+        - 部署方式：Docker 全栈 / 本地源码
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的报错日志或截图（可选）
+      description: 请确认已移除任何 Token 或密钥

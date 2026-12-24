@@ -1,0 +1,23 @@
+name: 功能建议 (Feature Request)
+description: 提出新场景、新平台接入（如钉钉/Telegram/Slack）或体验优化建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 描述你在科研训练或团队协作中遇到的具体痛点
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 你希望 DevCompanion 提供怎样的命令、卡片或界面能力？
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息（可选）
+      description: 涉及的训练框架（PyTorch / HF / DeepSpeed 等）、平台或参考截图
