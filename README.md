@@ -9,7 +9,7 @@ pip install -U devcompanion-client
 devcompanion run -- python train.py --batch-size 64
 ```
 
-[连接已有服务端](#快速开始) · [首次部署](#服务端部署) · [团队成员开户](#团队成员开户) · [系统架构](#系统架构)
+[连接已有服务端](#快速开始) · [首次部署](#服务端部署) · [团队成员开户](#团队成员开户) · [效果展示](#效果展示) · [系统架构](#系统架构)
 
 > **一次夜间训练**<br>
 > CUDA 显存不足 → 飞书告警 → 点「降参重跑」 → 客户端降低 batch size 重试。<br>
@@ -277,16 +277,32 @@ python -m server.manage_users unbind <用户名>   # 解除飞书绑定，允许
 
 </details>
 
-<!--
 ## 效果展示
 
-仅截取飞书卡片本体、勿含隐私信息。补齐以下四张截图后再取消整段注释。
+### Web 控制台与成员看板（零构建前端）
 
 <table>
-<tr><td><img src="docs/images/card-success.png" alt="训练成功"></td><td><img src="docs/images/card-oom.png" alt="显存不足"></td></tr>
-<tr><td><img src="docs/images/card-hang.png" alt="疑似假死"></td><td><img src="docs/images/card-data.png" alt="数据就绪"></td></tr>
+<tr>
+  <td align="center"><img src="https://raw.githubusercontent.com/Dannyzhou0512/DevCompanion/main/docs/images/web-setup.png" alt="成员接入向导 /setup"><br><sub>成员接入向导（<code>/setup</code>）：安装、验证、一键复制绑定与 IDE 导出</sub></td>
+  <td align="center"><img src="https://raw.githubusercontent.com/Dannyzhou0512/DevCompanion/main/docs/images/web-tasks.png" alt="我的任务看板 /tasks"><br><sub>我的任务看板（<code>/tasks</code>）：实时训练进度、历史指标与脱敏诊断</sub></td>
+</tr>
+<tr>
+  <td colspan="2" align="center"><img src="https://raw.githubusercontent.com/Dannyzhou0512/DevCompanion/main/docs/images/web-admin.png" alt="管理员控制台 /admin"><br><sub>本机管理员控制台（<code>/admin</code>）：系统运行状态、成员开户、轮换与解绑飞书</sub></td>
+</tr>
 </table>
--->
+
+### 飞书互动卡片（脱敏演示数据）
+
+<table>
+<tr>
+  <td align="center"><img src="https://raw.githubusercontent.com/Dannyzhou0512/DevCompanion/main/docs/images/card-success.png" alt="训练成功喜报"><br><sub>训练成功喜报（耗时、超参、最佳与最终指标）</sub></td>
+  <td align="center"><img src="https://raw.githubusercontent.com/Dannyzhou0512/DevCompanion/main/docs/images/card-oom.png" alt="显存不足告警"><br><sub>CUDA OOM 告警（本地脱敏日志 + 一键降参重启）</sub></td>
+</tr>
+<tr>
+  <td align="center"><img src="https://raw.githubusercontent.com/Dannyzhou0512/DevCompanion/main/docs/images/card-hang.png" alt="疑似假死提醒"><br><sub>疑似假死提醒（继续等待 / 强行重启）</sub></td>
+  <td align="center"><img src="https://raw.githubusercontent.com/Dannyzhou0512/DevCompanion/main/docs/images/card-data.png" alt="数据就绪通知"><br><sub>数据阶段通知（文件数、字节数与最新修改时间）</sub></td>
+</tr>
+</table>
 
 ## 安全与隐私边界
 
