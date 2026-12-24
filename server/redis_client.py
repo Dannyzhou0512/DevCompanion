@@ -78,5 +78,21 @@ class RedisClient:
     def delete_command_queue(self, agent_id: str, task_id: str) -> None:
         self.client.delete(self._key("cmd", agent_id, task_id))
 
+    def set_task_progress(self, task_id: str, data: dict[str, Any], ttl: int = AGENT_HEARTBEAT_TTL * 2) -> None:
+        self.client.set(self._key("progress", task_id), json.dumps(data, ensure_ascii=False), ex=ttl)
+
+    def get_task_progress(self, task_id: str) -> dict[str, Any] | None:
+        raw = self.client.get(self._key("progress", task_id))
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def delete_task_progress(self, task_id: str) -> None:
+        self.client.delete(self._key("progress", task_id))
+
 
 redis_client = RedisClient()

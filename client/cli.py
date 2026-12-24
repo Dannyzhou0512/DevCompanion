@@ -216,15 +216,45 @@ def _parse_run_args(args: list[str]):
     return hang_timeout, health_window, task_type, data_path, cmd
 
 
-def _start_heartbeat(cfg: ClientConfig, agent_id: str) -> threading.Thread:
+def _client_kwargs(timeout: float, trust_env: bool) -> dict:
+    return {"timeout": timeout} if trust_env else {"timeout": timeout, "trust_env": False}
+
+
+def _has_proxy_env() -> bool:
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        if os.getenv(name, "").strip():
+            return True
+    return False
+
+
+def _probe_direct_health(server_url: str) -> bool:
+    try:
+        with httpx.Client(timeout=5.0, trust_env=False) as direct_http:
+            resp = direct_http.get(f"{server_url}/health")
+            return resp.status_code == 200 and resp.json().get("status") == "ok"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _start_heartbeat(cfg: ClientConfig, agent_id: str, progress_getter=None) -> threading.Thread:
     headers = _headers(cfg)
     url = f"{cfg.server_url}/api/v1/agents/{agent_id}/heartbeat"
+    trust_env = getattr(cfg, "trust_env", True)
 
     def loop() -> None:
         while True:
             time.sleep(HEARTBEAT_INTERVAL_SEC)
+            payload = None
+            if callable(progress_getter):
+                try:
+                    payload = progress_getter()
+                except Exception:  # noqa: BLE001
+                    payload = None
             try:
-                httpx.post(url, headers=headers, timeout=10.0)
+                kwargs = {"headers": headers, **_client_kwargs(10.0, trust_env)}
+                if isinstance(payload, dict) and payload.get("task_id"):
+                    kwargs["json"] = payload
+                httpx.post(url, **kwargs)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -391,9 +421,10 @@ def _run_monitor(http, cfg, agent_id, task_id, settings, *, restarted, negotiate
     )
 
 
-def _parse_login_args(args: list[str]) -> tuple[str | None, str | None]:
+def _parse_login_args(args: list[str]) -> tuple[str | None, str | None, bool]:
     server_url: str | None = None
     agent_name: str | None = None
+    direct = False
     i = 0
     while i < len(args):
         token = args[i]
@@ -417,20 +448,24 @@ def _parse_login_args(args: list[str]) -> tuple[str | None, str | None]:
             agent_name = token.split("=", 1)[1]
             i += 1
             continue
+        if token == "--direct":
+            direct = True
+            i += 1
+            continue
         raise ValueError(f"不支持的参数：{token}")
-    return server_url, agent_name
+    return server_url, agent_name, direct
 
 
 def _cmd_login(args: list[str]) -> int:
     login_usage = (
-        "用法：devcompanion login [--server-url 地址] [--agent-name 名称]（别名：dc login）\n"
-        "交互式输入网关地址和 API Token，校验通过后保存到本机用户配置。"
+        "用法：devcompanion login [--server-url 地址] [--agent-name 名称] [--direct]（别名：dc login）\n"
+        "交互式输入网关地址和 API Token，校验通过后保存到本机用户配置。加 --direct 可忽略系统代理直连网关。"
     )
     if any(flag in ("-h", "--help") for flag in args):
         print(login_usage, flush=True)
         return 0
     try:
-        server_url_arg, agent_name_arg = _parse_login_args(args)
+        server_url_arg, agent_name_arg, direct = _parse_login_args(args)
     except ValueError as exc:
         print(f"[client] 参数错误：{exc}\n{login_usage}", flush=True)
         return 2
@@ -462,8 +497,9 @@ def _cmd_login(args: list[str]) -> int:
         )
         return 1
 
+    trust_env = False if direct else getattr(existing.config, "trust_env", True)
     headers = {"Authorization": f"Bearer {token}"}
-    with httpx.Client(timeout=10.0) as http:
+    with httpx.Client(**_client_kwargs(10.0, trust_env)) as http:
         try:
             health_resp = http.get(f"{server_url}/health")
         except Exception as exc:  # noqa: BLE001
@@ -472,6 +508,12 @@ def _cmd_login(args: list[str]) -> int:
                 "请确认服务端已启动且当前机器可访问该地址。",
                 flush=True,
             )
+            if trust_env and _has_proxy_env() and _probe_direct_health(server_url):
+                print(
+                    "[client] 提示：检测到系统代理环境变量，但直连网关正常。"
+                    "请改用 `devcompanion login --direct` 或设置 `DC_TRUST_ENV=0`。",
+                    flush=True,
+                )
             return 1
         try:
             health_data = health_resp.json()
@@ -509,9 +551,16 @@ def _cmd_login(args: list[str]) -> int:
         if agent_name_arg is not None
         else (existing.config.agent_name if existing.agent_name_source == "user_config" else "")
     )
-    saved_path = save_user_config(server_url, token, agent_name=agent_name)
+    saved_path = save_user_config(
+        server_url,
+        token,
+        agent_name=agent_name,
+        trust_env=False if direct else None,
+    )
     username = sanitize_text(str(whoami.get("username") or "unknown"))
     print(f"[client] 登录成功！当前账号：{username}", flush=True)
+    if direct:
+        print("[client] 已启用直连模式（忽略系统代理变量）。", flush=True)
     print(f"[client] 配置已保存到：{saved_path}", flush=True)
     if not whoami.get("feishu_bound"):
         print(
@@ -578,13 +627,15 @@ def _cmd_doctor(args: list[str]) -> int:
             flush=True,
         )
         return 1
+    trust_env = getattr(cfg, "trust_env", True)
+    mode_note = "，直连模式（已忽略系统代理）" if not trust_env else ""
     print(
-        f"[OK]   本地配置：Token 已设置（已脱敏，来源：{token_src}），网关 {cfg.server_url}（来源：{server_src}）",
+        f"[OK]   本地配置：Token 已设置（已脱敏，来源：{token_src}），网关 {cfg.server_url}（来源：{server_src}{mode_note}）",
         flush=True,
     )
 
     headers = _headers(cfg)
-    with httpx.Client(timeout=10.0) as http:
+    with httpx.Client(**_client_kwargs(10.0, trust_env)) as http:
         try:
             health_resp = http.get(f"{cfg.server_url}/health")
         except Exception as exc:  # noqa: BLE001
@@ -593,6 +644,12 @@ def _cmd_doctor(args: list[str]) -> int:
                 "       修复：确认服务端已启动且当前训练机可访问该网关地址。",
                 flush=True,
             )
+            if trust_env and _has_proxy_env() and _probe_direct_health(cfg.server_url):
+                print(
+                    "[HINT] 代理诊断：检测到本机设置了系统代理环境变量，但直连网关正常！\n"
+                    "       修复：运行 `devcompanion login --direct`，或在环境中设置 `DC_TRUST_ENV=0`（或将网关域名加入 NO_PROXY）。",
+                    flush=True,
+                )
             return 1
         try:
             health_data = health_resp.json()
@@ -745,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
         settings = replace(settings, cpu_only=True, auto_terminate=False)
     headers = _headers(cfg)
 
-    with httpx.Client(timeout=15.0) as http:
+    with httpx.Client(**_client_kwargs(15.0, getattr(cfg, "trust_env", True))) as http:
         try:
             resp = http.post(
                 f"{cfg.server_url}/api/v1/agents/register",
@@ -754,6 +811,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception as exc:  # noqa: BLE001
             print(f"[client] 无法连接服务端（{cfg.server_url}）：{type(exc).__name__}", flush=True)
+            if getattr(cfg, "trust_env", True) and _has_proxy_env() and _probe_direct_health(cfg.server_url):
+                print(
+                    "[client] 提示：检测到系统代理环境变量，直连网关正常。可设置 `DC_TRUST_ENV=0` 或运行 `devcompanion login --direct`。",
+                    flush=True,
+                )
             return 1
         if resp.status_code >= 400:
             _print_error("注册 Agent 失败", resp)
@@ -764,7 +826,20 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"[client] Agent 已注册：{agent_id}", flush=True)
 
-        _start_heartbeat(cfg, agent_id)
+        live_state: dict = {}
+
+        def _live_progress() -> dict | None:
+            active_task_id = live_state.get("task_id")
+            snap_fn = live_state.get("snapshot")
+            if not active_task_id or not callable(snap_fn):
+                return None
+            data = snap_fn()
+            return {"task_id": active_task_id, **data}
+
+        try:
+            _start_heartbeat(cfg, agent_id, progress_getter=_live_progress)
+        except TypeError:
+            _start_heartbeat(cfg, agent_id)
         git_commit = _get_git_commit()
 
         current_cmd = list(cmd)
@@ -869,7 +944,16 @@ def main(argv: list[str] | None = None) -> int:
                             download.close()
                             current_cmd = list(cmd)
                 else:
-                    result = watcher.run_command(current_cmd, hang_timeout=hang_timeout, monitor=monitor)
+                    live_state["task_id"] = task_id
+                    try:
+                        result = watcher.run_command(
+                            current_cmd,
+                            hang_timeout=hang_timeout,
+                            monitor=monitor,
+                            progress_ref=live_state,
+                        )
+                    finally:
+                        live_state.clear()
             except KeyboardInterrupt:
                 print("[client] 已被用户中断。", flush=True)
                 return 130

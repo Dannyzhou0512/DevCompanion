@@ -317,6 +317,67 @@ class ClientOnboardingTests(unittest.TestCase):
         self.assertIn("bind", unbound_resp["message"])
         send_msg_unbound.assert_not_called()
 
+    def test_login_direct_and_doctor_proxy_auto_diagnosis(self):
+        secret_token = "tok_direct_mode_123"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            seen_trust_env = []
+
+            def handler_ok(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/health":
+                    return httpx.Response(200, json={"status": "ok"})
+                if request.url.path == "/api/v1/auth/whoami":
+                    return httpx.Response(200, json={
+                        "username": "direct_user",
+                        "feishu_bound": True,
+                        "server_version": "1.2.0",
+                        "bitable_configured": True,
+                    })
+                return httpx.Response(404)
+
+            def make_client(**kw):
+                seen_trust_env.append(kw.get("trust_env"))
+                return _mock_client(handler_ok)
+
+            with patch.dict("os.environ", {"DC_CONFIG_PATH": str(cfg_path)}, clear=True), \
+                 patch.object(config, "load_dotenv", return_value=False), \
+                 patch.object(cli.getpass, "getpass", return_value=secret_token), \
+                 patch.object(cli.httpx, "Client", side_effect=make_client), \
+                 contextlib.redirect_stdout(io.StringIO()) as out:
+                code = cli.main(["login", "--server-url", "https://lab.example.org", "--direct"])
+            self.assertEqual(code, 0)
+            self.assertEqual(seen_trust_env, [False])
+            self.assertIn("直连模式", out.getvalue())
+            stored = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertIs(stored["trust_env"], False)
+
+            with patch.dict("os.environ", {"DC_CONFIG_PATH": str(cfg_path)}, clear=True), \
+                 patch.object(config, "load_dotenv", return_value=False):
+                resolved = config.resolve_config()
+            self.assertIs(resolved.config.trust_env, False)
+
+            # Doctor proxy diagnosis when default client times out under HTTP_PROXY
+            def handler_proxy_fail(request: httpx.Request) -> httpx.Response:
+                raise httpx.ConnectTimeout("proxy timeout", request=request)
+
+            def make_proxy_client(**kw):
+                if kw.get("trust_env") is False:
+                    return _mock_client(handler_ok)
+                return _mock_client(handler_proxy_fail)
+
+            env_proxy = {
+                "DC_CONFIG_PATH": str(cfg_path),
+                "DC_TRUST_ENV": "1",
+                "HTTPS_PROXY": "http://127.0.0.1:7890",
+            }
+            with patch.dict("os.environ", env_proxy, clear=True), \
+                 patch.object(config, "load_dotenv", return_value=False), \
+                 patch.object(cli.httpx, "Client", side_effect=make_proxy_client), \
+                 contextlib.redirect_stdout(io.StringIO()) as out_diag:
+                self.assertEqual(cli.main(["doctor"]), 1)
+            self.assertIn("代理诊断", out_diag.getvalue())
+            self.assertIn("DC_TRUST_ENV=0", out_diag.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,98 +4,145 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DevCompanion · 管理员控制台</title>
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v={{asset_revision}}">
+  <link rel="stylesheet" href="/static/admin.css?v={{asset_revision}}">
+  <script src="/static/admin.js?v={{asset_revision}}" defer></script>
+  <script src="/static/particle-background.js?v={{asset_revision}}" defer></script>
 </head>
-<body>
-  <main class="container">
-    <header class="header">
-      <div>
-        <h1 class="brand">DevCompanion 管理员控制台</h1>
-        <p class="subtitle">创建成员账号、一次性发放与轮换 API Token、启停成员权限。</p>
-      </div>
-      <nav class="nav-links">
-        <a href="/setup">接入向导</a>
-        <a href="/admin" class="active">管理控制台</a>
+<body class="admin-page">
+  <canvas id="particle-background" aria-hidden="true" hidden></canvas>
+  <header class="site-header">
+    <div class="shell site-header-inner">
+      <a class="product-name" href="/setup">DevCompanion</a>
+      <nav class="nav-links" aria-label="站点导航">
+        <a href="/setup">成员接入向导</a>
+        <a href="/tasks">我的任务</a>
+        <a href="/admin" aria-current="page">管理控制台</a>
+        <button type="button" class="btn btn-secondary hidden" id="btn-admin-logout">退出登录</button>
       </nav>
+    </div>
+  </header>
+  <main class="container">
+    <header class="page-intro">
+      <h1 class="brand">管理员控制台</h1>
+      <p class="subtitle">添加成员、发放接入凭据并查看飞书绑定状态。</p>
     </header>
 
-    <section class="card" id="login-card">
-      <h2>管理员登录</h2>
-      <p class="muted">管理员 Token 仅保存在当前页面 JavaScript 内存中，刷新或关闭页面即自动清空。</p>
-      <div class="field">
-        <label for="admin-token-input">DC_ADMIN_TOKEN</label>
-        <input id="admin-token-input" type="password" placeholder="输入服务端 .env 中配置的 DC_ADMIN_TOKEN" autocomplete="off" spellcheck="false">
-      </div>
-      <div class="actions">
-        <button type="button" class="btn" id="btn-admin-login">登录管理控制台</button>
-      </div>
-      <div id="login-status" class="status-box hidden" aria-live="polite"></div>
+    <section class="card admin-login" id="login-card" aria-labelledby="login-title">
+      <h2 id="login-title">管理员登录</h2>
+      <p class="muted" id="login-help">使用网关服务配置的管理员 Token（DC_ADMIN_TOKEN）。凭据仅在本页使用，刷新后需要重新登录。</p>
+      <form id="login-form">
+        <div class="field">
+          <label for="admin-token-input">管理员 Token</label>
+          <input id="admin-token-input" type="password" required autocomplete="off" spellcheck="false" aria-describedby="login-help">
+        </div>
+        <button type="submit" class="btn" id="btn-admin-login">登录控制台</button>
+      </form>
+      <p id="login-status" class="admin-feedback" role="status"></p>
     </section>
 
-    <div id="admin-panel" class="hidden">
-      <section class="card">
-        <div class="actions" style="justify-content: space-between; margin-bottom: 14px;">
-          <h2 style="margin: 0;">创建成员并生成 Token</h2>
-          <div class="actions">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh">刷新列表</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-admin-logout">退出</button>
-          </div>
-        </div>
-        <div class="grid-2">
+    <section id="system-status-bar" class="card admin-sysbar hidden" aria-label="系统运行状态">
+      <div class="admin-sysbar-items" id="system-status-items"></div>
+    </section>
+
+    <div id="admin-panel" class="admin-layout hidden">
+      <section class="card admin-create" aria-labelledby="create-title">
+        <h2 id="create-title" tabindex="-1">添加成员</h2>
+        <p class="muted">创建后可复制完整接入说明，私发给成员。</p>
+        <form id="create-form">
           <div class="field">
-            <label for="public-gateway-url">对外网关地址（用于生成发给成员的引导消息）</label>
-            <input id="public-gateway-url" type="url" placeholder="例如：https://xxxx.cpolar.top" autocomplete="off">
+            <label for="public-gateway-url">对外网关地址 <span class="admin-optional">可稍后填写</span></label>
+            <input id="public-gateway-url" type="url" maxlength="512" placeholder="https://你的网关域名" autocomplete="off" spellcheck="false" aria-describedby="gateway-help">
+            <p class="muted" id="gateway-help">填成员电脑能访问的地址，复制接入说明时会用到。隧道地址变动后请更新。</p>
           </div>
           <div class="field">
-            <label for="new-username">新成员用户名（1-64 位字母、数字、._-）</label>
-            <input id="new-username" type="text" placeholder="例如：zhangsan" autocomplete="off" spellcheck="false">
+            <label for="new-username">新成员用户名</label>
+            <input id="new-username" type="text" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="例如 zhangsan" aria-describedby="username-help">
+            <p class="muted" id="username-help">1–64 位英文字母、数字、点、下划线或短横线。</p>
           </div>
-        </div>
-        <div class="actions">
-          <button type="button" class="btn" id="btn-create-user">创建成员并生成 Token</button>
-        </div>
-        <div id="create-status" class="status-box hidden" aria-live="polite"></div>
+          <button type="submit" class="btn" id="btn-create-user">创建成员并生成 Token</button>
+          <p id="create-status" class="admin-feedback" role="status"></p>
+        </form>
+        <details class="admin-handoff">
+          <summary>发放后怎么确认接入</summary>
+          <ol>
+            <li>把生成的接入说明私发给成员。</li>
+            <li>请成员打开向导验证身份，绑定飞书并发送测试通知。</li>
+            <li>刷新成员列表确认绑定状态，再请成员确认收到通知。</li>
+          </ol>
+        </details>
       </section>
 
-      <section class="card">
-        <h2 style="margin: 0 0 12px;">成员列表</h2>
-        <div id="list-status" class="status-box hidden" aria-live="polite"></div>
-        <div class="table-wrap">
+      <section class="card admin-members" aria-labelledby="members-title">
+        <div class="admin-section-head">
+          <div>
+            <h2 id="members-title" tabindex="-1">成员列表</h2>
+            <p id="members-summary" class="muted" aria-live="polite"></p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="btn-refresh">刷新列表</button>
+        </div>
+        <div class="admin-filters">
+          <div class="field">
+            <label for="member-search">搜索用户名</label>
+            <input id="member-search" type="search" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="member-filter">筛选成员</label>
+            <select id="member-filter">
+              <option value="all">全部成员</option>
+              <option value="unbound">待绑定飞书（已启用）</option>
+              <option value="disabled">已停用</option>
+            </select>
+          </div>
+        </div>
+        <p id="list-status" class="admin-feedback" role="status"></p>
+        <div id="members-table" class="table-wrap hidden" tabindex="0" role="region" aria-labelledby="members-title">
+          <p class="muted admin-scroll-hint">列表可左右滑动，账号操作在右侧。</p>
           <table>
             <thead>
               <tr>
-                <th>用户名</th>
-                <th>账号状态</th>
-                <th>飞书绑定</th>
-                <th>操作</th>
+                <th scope="col">用户名</th>
+                <th scope="col">账号状态</th>
+                <th scope="col">飞书绑定</th>
+                <th scope="col">账号操作</th>
               </tr>
             </thead>
             <tbody id="users-tbody"></tbody>
           </table>
         </div>
+        <div id="members-empty" class="admin-empty hidden">
+          <p id="members-empty-text"></p>
+          <button type="button" class="btn btn-secondary" id="btn-clear-filters">清除搜索和筛选</button>
+        </div>
       </section>
     </div>
   </main>
 
-  <div id="token-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-    <div class="modal">
-      <h3 id="modal-title">一次性 API Token</h3>
-      <div class="modal-warn">
-        重要提示：数据库仅保存 Token 哈希，关闭此弹窗后将<strong>无法再次查看</strong>。请立即复制并通过私聊或安全渠道发给对应成员。
-      </div>
-      <p class="muted" id="modal-user-meta"></p>
-      <div class="code-row">
-        <pre class="code-box" id="modal-token-value"></pre>
-      </div>
-      <div class="actions" style="margin-top: 14px;">
-        <button type="button" class="btn" id="btn-copy-token">复制 Token</button>
-        <button type="button" class="btn btn-secondary" id="btn-copy-guide">复制完整发给客户的引导消息</button>
-        <button type="button" class="btn btn-secondary" id="btn-close-modal">我已复制，关闭</button>
-      </div>
-    </div>
-  </div>
+{{site_footer}}
 
-  <div id="toast" class="toast hidden" role="status"></div>
-  <script src="/static/admin.js" defer></script>
+  <dialog class="admin-dialog" id="token-modal" aria-labelledby="modal-title" aria-describedby="modal-help">
+    <h2 id="modal-title" tabindex="-1" autofocus></h2>
+    <p id="modal-user-meta"></p>
+    <p class="modal-warn" id="modal-help">为安全起见，关闭窗口后无法再次查看此 Token。请通过私聊等安全渠道发给成员。</p>
+    <div class="field">
+      <label for="modal-token-value">成员 Token</label>
+      <textarea id="modal-token-value" class="mono" rows="2" readonly></textarea>
+    </div>
+    <div class="field">
+      <label for="modal-gateway-url">接入说明中的网关地址</label>
+      <input id="modal-gateway-url" type="url" maxlength="512" placeholder="https://你的网关域名" autocomplete="off" spellcheck="false" aria-describedby="modal-gateway-help">
+      <p class="muted" id="modal-gateway-help">填好地址即可复制完整接入说明。</p>
+    </div>
+    <div class="actions">
+      <button type="button" class="btn" id="btn-copy-guide">复制接入说明</button>
+      <button type="button" class="btn btn-secondary" id="btn-copy-token">仅复制 Token</button>
+      <button type="button" class="btn btn-secondary" id="btn-close-modal">关闭</button>
+    </div>
+    <p id="modal-status" class="admin-feedback" role="status"></p>
+    <div id="manual-copy" class="field hidden">
+      <label for="manual-copy-text">接入说明</label>
+      <textarea id="manual-copy-text" rows="6" readonly></textarea>
+    </div>
+  </dialog>
 </body>
 </html>

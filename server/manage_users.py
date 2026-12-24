@@ -14,6 +14,7 @@ from server.user_service import (
     list_users,
     rotate_user_token,
     set_user_active,
+    unbind_user_feishu,
     validate_username,
 )
 
@@ -94,6 +95,17 @@ def _cmd_rotate(session_factory: Callable, username: str) -> int:
     return 0
 
 
+def _cmd_unbind(session_factory: Callable, username: str) -> int:
+    try:
+        with session_factory() as db:
+            unbind_user_feishu(db, username)
+    except UserNotFoundError as exc:
+        print(f"[manage_users] {exc}", flush=True)
+        return 1
+    print(f"[manage_users] 账号 {username} 已解除飞书绑定，成员可重新发送 bind 绑定新飞书账号。", flush=True)
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m server.manage_users",
@@ -115,6 +127,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_rotate = sub.add_parser("rotate", help="轮换成员 API Token（旧 Token 立即失效）。")
     p_rotate.add_argument("username", help="要轮换 Token 的用户名。")
+
+    p_unbind = sub.add_parser("unbind", help="解除成员的飞书绑定（允许重新绑定新飞书账号）。")
+    p_unbind.add_argument("username", help="要解绑飞书的用户名。")
     return parser
 
 
@@ -135,6 +150,8 @@ def main(argv: list[str] | None = None, *, session_factory: Callable | None = No
         return _cmd_set_active(factory, args.username, True)
     if args.command == "rotate":
         return _cmd_rotate(factory, args.username)
+    if args.command == "unbind":
+        return _cmd_unbind(factory, args.username)
     return 2
 
 

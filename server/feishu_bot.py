@@ -621,6 +621,113 @@ def _query_bound_username(open_id: str) -> str | None:
         return user.username if user else None
 
 
+def _format_duration(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "未知"
+    total = int(seconds)
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def _format_metrics_inline(progress: dict[str, Any] | None) -> str:
+    if not isinstance(progress, dict):
+        return ""
+    parts: list[str] = []
+    final_m = progress.get("final_metrics")
+    if isinstance(final_m, dict) and final_m:
+        parts.append(" · ".join(f"{k}={v}" for k, v in list(final_m.items())[:5]))
+    best_m = progress.get("best_metrics")
+    if isinstance(best_m, dict) and best_m:
+        best_items = {k: v for k, v in best_m.items() if k != "best_epoch"}
+        if best_items:
+            parts.append("最佳 " + " · ".join(f"{k}={v}" for k, v in list(best_items.items())[:3]))
+    return " | ".join(parts)
+
+
+_TASK_STATUS_ZH = {
+    "running": "运行中",
+    "succeeded": "成功",
+    "failed": "失败",
+    "ignored": "已忽略",
+    "restarting": "重启中",
+    "action_received": "已处置",
+    "cannot_downscale": "无法降参",
+    "circuit_broken": "已熔断",
+}
+
+
+def _query_user_status_text(open_id: str) -> str:
+    with SessionLocal() as db:
+        user = db.scalar(
+            select(User).where(
+                User.feishu_open_id == open_id,
+                User.is_active.is_(True),
+            )
+        )
+        if user is None:
+            return "尚未绑定，请先发送：bind <你的Token>"
+
+        recent_tasks = list(
+            db.scalars(
+                select(Task)
+                .where(Task.user_id == user.id)
+                .order_by(Task.started_at.desc())
+                .limit(10)
+            )
+        )
+        agents = {
+            agent.id: agent.agent_name
+            for agent in db.scalars(select(Agent).where(Agent.user_id == user.id))
+        }
+
+    running = [t for t in recent_tasks if t.status == "running"][:5]
+    finished = [t for t in recent_tasks if t.status != "running"][:3]
+
+    lines = [f"账号：{user.username}"]
+    if running:
+        lines.append(f"\n【运行中任务（{len(running)}）】")
+        now = datetime.now(timezone.utc)
+        for task in running:
+            progress = None
+            try:
+                progress = redis_client.get_task_progress(task.id)
+            except RedisError:
+                progress = None
+            elapsed = None
+            if isinstance(progress, dict) and isinstance(progress.get("elapsed_sec"), (int, float)):
+                elapsed = float(progress["elapsed_sec"])
+            elif task.started_at is not None:
+                started = task.started_at
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                elapsed = max(0.0, (now - started).total_seconds())
+            machine = agents.get(task.agent_id, "unknown")
+            header = f"• {task.task_name or task.id[:8]}（{machine}，已运行 {_format_duration(elapsed)}）"
+            metrics_text = _format_metrics_inline(progress)
+            if metrics_text:
+                header += f"\n  进度：{metrics_text}"
+            lines.append(header)
+    else:
+        lines.append("\n当前无运行中任务。")
+
+    if finished:
+        lines.append("\n【最近结束任务】")
+        for task in finished:
+            label = _TASK_STATUS_ZH.get(task.status, task.status)
+            summary = (task.summary or "").strip()
+            detail = f" · {summary[:60]}" if summary else ""
+            lines.append(f"• [{label}] {task.task_name or task.id[:8]}{detail}")
+    elif not running:
+        lines.append("暂无历史任务记录。")
+
+    return "\n".join(lines)
+
+
 def _handle_message_event(event: P2ImMessageReceiveV1) -> None:
     header = event.header
     message = event.event.message
@@ -658,8 +765,10 @@ def _handle_message_event(event: P2ImMessageReceiveV1) -> None:
             reply = f"当前绑定用户：{username}"
         else:
             reply = "尚未绑定，请先发送：bind <你的Token>"
+    elif command == "status":
+        reply = _query_user_status_text(open_id)
     else:
-        reply = "未知指令。发送 ping 查看绑定状态，或发送 bind <你的Token> 绑定飞书账号。"
+        reply = "未知指令。可用指令：status（查看任务进度）、ping（查看绑定状态）、bind <你的Token>（绑定飞书账号）。"
 
     send_text_message(open_id, reply)
 
@@ -686,6 +795,49 @@ def check_restart_budget(chain_key: str, max_retries: int | None = None) -> tupl
     limit = server_config.MAX_AUTO_RETRIES if max_retries is None else max_retries
     count = redis_client.incr_retry_count(chain_key)
     return count <= limit, count
+
+
+def _build_processed_hang_card(task: Task, action: str, *, over_budget: bool) -> dict:
+    if over_budget:
+        title, color = "累计重试预算已用完", "red"
+        note = "⚠️ 累计重试预算已用完，已请求客户端中止，请人工排查。"
+    elif action == "continue_wait":
+        title, color = "已选择继续等待", "grey"
+        note = "✅ 已下发继续等待指令，客户端将重置静默计时。"
+    else:
+        title, color = "已下发强行重启", "blue"
+        note = "✅ 已下发强行重启指令，等待客户端清理进程树并重跑。"
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": color, "title": {"tag": "plain_text", "content": title}},
+        "elements": [{
+            "tag": "div",
+            "text": {"tag": "plain_text", "content": f"{task.task_name or '任务'} ({task.id})\n{note}"},
+        }],
+    }
+
+
+def _build_processed_data_card(task: Task, outcome: dict[str, Any], action: str) -> dict:
+    if action == "ignore":
+        title, color = f"{outcome['title']} · 已忽略", "grey"
+        note = "✅ 已忽略本次数据阶段告警。"
+    elif action == "resume_download":
+        title, color = "已下发继续续传", "blue"
+        note = "✅ 已下发继续续传指令，等待原终端校验源与分片并回执。"
+    else:
+        title, color = "已下发重跑指令", "blue"
+        note = "✅ 已下发重跑指令，等待原终端回执。"
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": color, "title": {"tag": "plain_text", "content": title}},
+        "elements": [{
+            "tag": "div",
+            "text": {
+                "tag": "plain_text",
+                "content": f"任务 {task.id}\n{data_tasks.describe(outcome)}\n{note}",
+            },
+        }],
+    }
 
 
 def _handle_hang_action(db, task, incident_id, action):
@@ -717,8 +869,11 @@ def _handle_hang_action(db, task, incident_id, action):
         redis_client.push_command(task.agent_id, command)
     except RedisError:
         logger.warning("Redis monitor command dispatch failed; command remains in task events")
+    card = _build_processed_hang_card(task, action, over_budget=over_budget)
     return _toast_response(
-        "累计重试预算已用完，已请求客户端中止" if over_budget else "已发出指令，等待客户端回执"
+        "累计重试预算已用完，已请求客户端中止" if over_budget else "已发出指令，等待客户端回执",
+        "warning" if over_budget else "info",
+        card_data=card,
     )
 
 
@@ -752,7 +907,11 @@ def _handle_data_action(db, task, action, outcome):
             redis_client.set_retry_count(chain_key, task.retry_count)
     except RedisError:
         logger.warning("Redis data command dispatch failed; command remains in task events")
-    return _toast_response("已忽略本次告警" if action == "ignore" else "已提交操作，等待原终端回执")
+    card = _build_processed_data_card(task, outcome, action)
+    return _toast_response(
+        "已忽略本次告警" if action == "ignore" else "已提交操作，等待原终端回执",
+        card_data=card,
+    )
 
 
 def _handle_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerResponse:
@@ -846,7 +1005,7 @@ def _handle_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerRespon
                 task.retry_count = new_count
                 command.update(target_batch_size=target, retry_count=new_count)
                 mode = "restart"
-                toast = f"已下发降参重跑指令（BS -> {target}，第  {new_count}/{limit} 次）"
+                toast = f"已下发降参重跑指令（BS -> {target}，第 {new_count}/{limit} 次）"
 
         db.add(TaskEvent(
             task_id=task.id,

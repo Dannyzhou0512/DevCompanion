@@ -71,7 +71,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> bool:
 
 
 def run_command(cmd: list[str], hang_timeout: float | None = None, *, monitor=None,
-                sampler_factory=ProcessActivity, log_observer=None) -> dict:
+                sampler_factory=ProcessActivity, log_observer=None, progress_ref=None) -> dict:
     if not cmd:
         return {
             "exit_code": 2,
@@ -120,6 +120,17 @@ def run_command(cmd: list[str], hang_timeout: float | None = None, *, monitor=No
 
     spawned_at = time.monotonic()
     assert proc.stdout is not None
+
+    if isinstance(progress_ref, dict):
+        def _snapshot() -> dict:
+            with metrics_lock:
+                summary = tracker.summary()
+            return {
+                "elapsed_sec": round(time.monotonic() - start, 1),
+                **summary,
+            }
+
+        progress_ref["snapshot"] = _snapshot
 
     def _reader() -> None:
         try:
@@ -209,6 +220,8 @@ def run_command(cmd: list[str], hang_timeout: float | None = None, *, monitor=No
         raise
     finally:
         stop_sampling.set()
+        if isinstance(progress_ref, dict):
+            progress_ref.pop("snapshot", None)
 
     exited_at = exit_times[-1] if exit_times else time.monotonic()
     reader_thread.join(timeout=2.0)

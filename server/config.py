@@ -59,6 +59,7 @@ DC_ADMIN_LOCAL_HOST_ONLY = os.getenv("DC_ADMIN_LOCAL_HOST_ONLY", "true").strip()
     "no",
     "off",
 }
+DC_PUBLIC_URL = os.getenv("DC_PUBLIC_URL", "").strip().rstrip("/")
 
 # 运行常量
 AGENT_HEARTBEAT_TTL = 60

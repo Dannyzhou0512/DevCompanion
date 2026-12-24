@@ -69,9 +69,12 @@ class ServerOpsTests(unittest.TestCase):
             self.assertEqual(env_map["FEISHU_APP_SECRET"], app_secret)
             self.assertGreaterEqual(len(env_map["POSTGRES_PASSWORD"]), 24)
             self.assertGreaterEqual(len(env_map["REDIS_PASSWORD"]), 24)
+            self.assertGreaterEqual(len(env_map["DC_ADMIN_TOKEN"]), 32)
+            self.assertEqual(env_map["DC_ADMIN_LOCAL_HOST_ONLY"], "true")
             self.assertNotEqual(env_map["POSTGRES_PASSWORD"], env_map["REDIS_PASSWORD"])
             self.assertNotIn(env_map["POSTGRES_PASSWORD"], out.getvalue())
             self.assertNotIn(env_map["REDIS_PASSWORD"], out.getvalue())
+            self.assertNotIn(env_map["DC_ADMIN_TOKEN"], out.getvalue())
 
             # Default behavior refuses to overwrite existing file
             with contextlib.redirect_stdout(io.StringIO()) as out_refuse:
@@ -167,10 +170,18 @@ class ServerOpsTests(unittest.TestCase):
         self.assertNotIn(user.api_token_hash, out_rotate.getvalue())
         self.assertNotIn(old_hash, out_rotate.getvalue())
 
+        # Unbind Feishu
+        self.assertEqual(user.feishu_open_id, secret_open_id)
+        with contextlib.redirect_stdout(io.StringIO()) as out_unbind:
+            self.assertEqual(manage_users.main(["unbind", "student_a"], session_factory=factory), 0)
+        self.assertIsNone(user.feishu_open_id)
+        self.assertIn("已解除飞书绑定", out_unbind.getvalue())
+
         # Missing user returns 1
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(manage_users.main(["disable", "nobody"], session_factory=factory), 1)
             self.assertEqual(manage_users.main(["rotate", "nobody"], session_factory=factory), 1)
+            self.assertEqual(manage_users.main(["unbind", "nobody"], session_factory=factory), 1)
 
 
 if __name__ == "__main__":

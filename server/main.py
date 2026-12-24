@@ -1,30 +1,35 @@
 # -*- coding: utf-8 -*-
 """FastAPI 中心网关：健康检查、Agent/任务 API、智能诊断与飞书告警联动。"""
 
+from collections import deque
+from datetime import timezone
 import logging
+from hashlib import sha256
+from html import escape
 from pathlib import Path
 import secrets
 import shlex
+import threading
 import time
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from server import config as server_config, data_tasks, run_monitor
+from server import __version__ as SERVER_VERSION, config as server_config, data_tasks, run_monitor
 from server.auth import get_current_user
 from server.bitable_sync import enqueue_task_archive
 from server.db import engine, get_db
 from server.diagnoser import diagnose_failure
 from server.experiment_results import clean_results
 from server.feishu_bot import send_data_card, send_failure_card, send_success_card, send_text_message
-from server.models import Agent, Task, TaskEvent, User, utcnow
+from server.models import Agent, BitableOutbox, Task, TaskEvent, User, utcnow
 from server.redis_client import redis_client
 from server.sanitizer import sanitize_argv, sanitize_text
 from server.task_state import active_incident, latest_payload, root_for_task, task_command
@@ -36,13 +41,23 @@ from server.user_service import (
     list_users as service_list_users,
     rotate_user_token as service_rotate_user_token,
     set_user_active as service_set_user_active,
+    unbind_user_feishu as service_unbind_user_feishu,
 )
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="DevCompanion Server", version="1.2.0")
+app = FastAPI(title="DevCompanion Server", version=SERVER_VERSION)
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+WEB_ASSETS = (
+    "styles.css",
+    "admin.css",
+    "tasks.css",
+    "setup.js",
+    "admin.js",
+    "tasks.js",
+    "particle-background.js",
+)
 if WEB_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
@@ -95,6 +110,13 @@ class AgentRegisterIn(BaseModel):
     hostname: str = Field(default="", max_length=255)
 
 
+class AgentHeartbeatIn(BaseModel):
+    task_id: str | None = Field(default=None, max_length=64)
+    elapsed_sec: float | None = Field(default=None, ge=0, le=86400 * 365)
+    final_metrics: dict[str, Any] = Field(default_factory=dict, max_length=16)
+    best_metrics: dict[str, Any] = Field(default_factory=dict, max_length=16)
+
+
 class TaskStartIn(BaseModel):
     agent_id: str
     task_name: str = Field(default="", max_length=255)
@@ -143,6 +165,10 @@ class AdminCreateUserIn(BaseModel):
 
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_ADMIN_FAIL_WINDOW_SEC = 60.0
+_ADMIN_FAIL_LIMIT = 15
+_ADMIN_FAILURES: dict[str, deque[float]] = {}
+_ADMIN_FAIL_LOCK = threading.Lock()
 
 
 def _extract_hostname(host_header: str) -> str:
@@ -169,16 +195,54 @@ def _is_local_host(host_header: str) -> bool:
     return _extract_hostname(host_header) in _LOCAL_HOSTS
 
 
-def _require_local_admin_host(request: Request) -> None:
+def _is_local_admin_request(request: Request) -> bool:
     if not server_config.DC_ADMIN_LOCAL_HOST_ONLY:
-        return
+        return True
     host_header = request.headers.get("host", "")
     forwarded_host = request.headers.get("x-forwarded-host", "").strip()
-    if not _is_local_host(host_header) or (forwarded_host and not _is_local_host(forwarded_host)):
+    return _is_local_host(host_header) and (not forwarded_host or _is_local_host(forwarded_host))
+
+
+def _require_local_admin_host(request: Request) -> None:
+    if not _is_local_admin_request(request):
         raise HTTPException(
             status_code=403,
             detail="管理控制台仅允许本机访问（请通过 http://127.0.0.1 或 http://localhost 打开，禁止通过公网隧道域名访问）。",
         )
+
+
+def _client_rate_key(request: Request) -> str:
+    client = getattr(request, "client", None)
+    return getattr(client, "host", None) or "unknown"
+
+
+def _check_admin_rate_limit(key: str) -> None:
+    now = time.monotonic()
+    with _ADMIN_FAIL_LOCK:
+        bucket = _ADMIN_FAILURES.get(key)
+        if not bucket:
+            return
+        while bucket and now - bucket[0] > _ADMIN_FAIL_WINDOW_SEC:
+            bucket.popleft()
+        if len(bucket) >= _ADMIN_FAIL_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail="管理员认证失败次数过多，请 1 分钟后再试。",
+            )
+
+
+def _record_admin_failure(key: str) -> None:
+    now = time.monotonic()
+    with _ADMIN_FAIL_LOCK:
+        bucket = _ADMIN_FAILURES.setdefault(key, deque())
+        while bucket and now - bucket[0] > _ADMIN_FAIL_WINDOW_SEC:
+            bucket.popleft()
+        bucket.append(now)
+
+
+def _clear_admin_failures(key: str) -> None:
+    with _ADMIN_FAIL_LOCK:
+        _ADMIN_FAILURES.pop(key, None)
 
 
 def _require_admin(
@@ -193,6 +257,8 @@ def _require_admin(
             status_code=503,
             detail="管理接口未启用：请先在服务端 .env 中配置 DC_ADMIN_TOKEN 并重启网关。",
         )
+    rate_key = _client_rate_key(request)
+    _check_admin_rate_limit(rate_key)
     candidate = ""
     if x_admin_token and x_admin_token.strip():
         candidate = x_admin_token.strip()
@@ -201,18 +267,75 @@ def _require_admin(
         if len(parts) == 2 and parts[0].lower() == "bearer":
             candidate = parts[1].strip()
     if not candidate or not secrets.compare_digest(candidate, expected):
+        _record_admin_failure(rate_key)
         raise HTTPException(
             status_code=401,
             detail="管理员 Token 无效或缺失。",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    _clear_admin_failures(rate_key)
 
 
-def _web_page(filename: str) -> FileResponse:
+def _asset_revision() -> str:
+    revision = sha256()
+    for asset in WEB_ASSETS:
+        asset_path = WEB_DIR / asset
+        if asset_path.is_file():
+            revision.update(asset_path.read_bytes())
+    return revision.hexdigest()[:16]
+
+
+def _web_page(filename: str) -> HTMLResponse:
     path = WEB_DIR / filename
     if not path.is_file():
         raise HTTPException(status_code=404, detail="页面资源不存在")
-    return FileResponse(path, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
+    footer = (WEB_DIR / "footer.html").read_text(encoding="utf-8")
+    page = path.read_text(encoding="utf-8").replace("{{site_footer}}", footer)
+    page = page.replace("{{asset_revision}}", _asset_revision())
+    return HTMLResponse(
+        page.replace("{{server_version}}", escape(app.version)),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _admin_blocked_page() -> HTMLResponse:
+    rev = _asset_revision()
+    footer = (WEB_DIR / "footer.html").read_text(encoding="utf-8").replace(
+        "{{server_version}}", escape(app.version)
+    )
+    html_body = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DevCompanion · 仅限网关本机访问</title>
+  <link rel="stylesheet" href="/static/styles.css?v={rev}">
+</head>
+<body>
+  <header class="site-header">
+    <div class="shell site-header-inner">
+      <a class="product-name" href="/setup">DevCompanion</a>
+      <nav class="nav-links" aria-label="站点导航">
+        <a href="/setup">成员接入向导</a>
+        <a href="/tasks">我的任务</a>
+      </nav>
+    </div>
+  </header>
+  <main class="container">
+    <section class="card" style="max-width:600px;margin:24px auto;">
+      <h2>管理控制台仅限网关本机访问</h2>
+      <p class="muted">出于安全保护，管理员控制台默认禁止通过公网隧道或外部域名打开。</p>
+      <p>如果你是<strong>团队成员</strong>，请使用成员接入向导或查看个人任务进度；如果你是<strong>管理员</strong>，请在运行网关的电脑上打开 <code>http://127.0.0.1:8000/admin</code>。</p>
+      <div class="actions">
+        <a class="btn" href="/setup" style="text-decoration:none;">前往成员接入向导</a>
+        <a class="btn btn-secondary" href="/tasks" style="text-decoration:none;">查看我的任务</a>
+      </div>
+    </section>
+  </main>
+{footer}
+</body>
+</html>"""
+    return HTMLResponse(html_body, status_code=403, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/", include_in_schema=False)
@@ -221,9 +344,48 @@ def setup_page():
     return _web_page("setup.html")
 
 
+@app.get("/tasks", include_in_schema=False)
+def tasks_page():
+    return _web_page("tasks.html")
+
+
 @app.get("/admin", include_in_schema=False)
-def admin_page(_host_ok: None = Depends(_require_local_admin_host)):
+def admin_page(request: Request):
+    if not _is_local_admin_request(request):
+        return _admin_blocked_page()
     return _web_page("admin.html")
+
+
+@app.get("/api/v1/admin/status")
+def admin_system_status(
+    _admin: None = Depends(_require_admin),
+    db: Session = Depends(get_db),
+):
+    pg_ok = True
+    outbox_pending = 0
+    outbox_failed = 0
+    try:
+        outbox_pending = int(
+            db.scalar(select(func.count(BitableOutbox.id)).where(BitableOutbox.status == "pending")) or 0
+        )
+        outbox_failed = int(
+            db.scalar(select(func.count(BitableOutbox.id)).where(BitableOutbox.status == "failed")) or 0
+        )
+    except Exception:  # noqa: BLE001
+        pg_ok = False
+    redis_ok = True
+    try:
+        redis_ok = bool(redis_client.client.ping())
+    except Exception:  # noqa: BLE001
+        redis_ok = False
+    return {
+        "postgres": "ok" if pg_ok else "error",
+        "redis": "ok" if redis_ok else "error",
+        "outbox_pending": outbox_pending,
+        "outbox_failed": outbox_failed,
+        "public_url": server_config.DC_PUBLIC_URL,
+        "server_version": app.version,
+    }
 
 
 @app.get("/api/v1/admin/users")
@@ -264,6 +426,19 @@ def admin_rotate_user(
     except UserNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"user": user, "api_token": token}
+
+
+@app.post("/api/v1/admin/users/{username}/unbind")
+def admin_unbind_user(
+    username: str,
+    _admin: None = Depends(_require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        user = service_unbind_user_feishu(db, username)
+    except UserNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"user": user}
 
 
 @app.post("/api/v1/admin/users/{username}/disable")
@@ -442,14 +617,185 @@ def register_agent(
 @app.post("/api/v1/agents/{agent_id}/heartbeat")
 def agent_heartbeat(
     agent_id: str,
+    body: AgentHeartbeatIn | None = Body(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     agent = _get_owned_agent(db, agent_id, current_user)
     agent.last_seen_at = utcnow()
     db.commit()
-    redis_client.touch_agent_heartbeat(agent.id)
+    try:
+        redis_client.touch_agent_heartbeat(agent.id)
+    except RedisError:
+        logger.warning("Redis agent heartbeat update failed")
+
+    if body and body.task_id:
+        task = db.get(Task, body.task_id)
+        if task is not None and task.user_id == current_user.id and task.agent_id == agent.id and task.status == "running":
+            cleaned = clean_results(body.final_metrics, body.best_metrics, {})
+            progress: dict[str, Any] = {
+                "updated_at": time.time(),
+                **cleaned,
+            }
+            if body.elapsed_sec is not None:
+                progress["elapsed_sec"] = round(float(body.elapsed_sec), 1)
+            try:
+                redis_client.set_task_progress(task.id, progress)
+            except RedisError:
+                logger.warning("Redis task progress update failed")
     return {"status": "ok", "agent_id": agent.id}
+
+
+def _iso_utc(dt) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+def _serialize_task_item(
+    task: Task,
+    agent_map: dict[str, Agent],
+    events_by_task: dict[str, list[TaskEvent]],
+    *,
+    include_logs: bool = False,
+) -> dict[str, Any]:
+    agent = agent_map.get(task.agent_id)
+    events = events_by_task.get(task.id, [])
+    started_payload: dict[str, Any] = {}
+    finish_payload: dict[str, Any] = {}
+    diagnosis: dict[str, Any] | None = None
+    for ev in events:
+        if ev.event_type == "task_started" and isinstance(ev.payload, dict):
+            started_payload = ev.payload
+        elif ev.event_type in ("task_finished", "task_failed") and isinstance(ev.payload, dict):
+            finish_payload = ev.payload
+            if isinstance(ev.payload.get("diagnosis"), dict):
+                diagnosis = ev.payload["diagnosis"]
+
+    duration_sec = finish_payload.get("duration_sec")
+    if duration_sec is None and task.started_at is not None:
+        end_dt = task.finished_at or utcnow()
+        start_dt = task.started_at
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=timezone.utc)
+        if end_dt.tzinfo is None:
+            end_dt = end_dt.replace(tzinfo=timezone.utc)
+        duration_sec = round(max(0.0, (end_dt - start_dt).total_seconds()), 1)
+
+    experiment: dict[str, Any] = {}
+    for key in ("final_metrics", "best_metrics", "hyperparameters"):
+        val = finish_payload.get(key)
+        if isinstance(val, dict) and val:
+            experiment[key] = val
+
+    live_progress = None
+    if task.status == "running":
+        try:
+            live_progress = redis_client.get_task_progress(task.id)
+        except RedisError:
+            live_progress = None
+
+    item: dict[str, Any] = {
+        "id": task.id,
+        "task_name": task.task_name or task.id[:8],
+        "task_type": started_payload.get("task_type", "train"),
+        "status": task.status,
+        "exit_code": task.exit_code,
+        "retry_count": task.retry_count,
+        "git_commit": task.git_commit or "",
+        "args": task.args or "",
+        "summary": task.summary or "",
+        "agent_name": agent.agent_name if agent else "unknown",
+        "hostname": agent.hostname if agent else "",
+        "started_at": _iso_utc(task.started_at),
+        "finished_at": _iso_utc(task.finished_at),
+        "duration_sec": duration_sec,
+        "experiment": experiment,
+        "diagnosis": diagnosis,
+        "live_progress": live_progress,
+    }
+    if include_logs:
+        item["tail_logs"] = (task.tail_logs or "")[-8000:]
+        item["events"] = [
+            {
+                "event_type": ev.event_type,
+                "actor": ev.actor,
+                "created_at": _iso_utc(ev.created_at),
+            }
+            for ev in events[-20:]
+        ]
+    return item
+
+
+@app.get("/api/v1/tasks")
+def list_user_tasks(
+    limit: int = Query(default=40, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    tasks = list(
+        db.scalars(
+            select(Task)
+            .where(Task.user_id == current_user.id)
+            .order_by(Task.started_at.desc())
+            .limit(limit)
+        )
+    )
+    agent_map = {
+        agent.id: agent
+        for agent in db.scalars(select(Agent).where(Agent.user_id == current_user.id))
+    }
+    task_ids = [t.id for t in tasks]
+    events_by_task: dict[str, list[TaskEvent]] = {}
+    if task_ids:
+        for ev in db.scalars(
+            select(TaskEvent)
+            .where(
+                TaskEvent.task_id.in_(task_ids),
+                TaskEvent.event_type.in_(("task_started", "task_finished", "task_failed")),
+            )
+            .order_by(TaskEvent.id.asc())
+        ):
+            events_by_task.setdefault(ev.task_id, []).append(ev)
+
+    serialized = [_serialize_task_item(t, agent_map, events_by_task) for t in tasks]
+    counts = {
+        "total": len(serialized),
+        "running": sum(1 for t in serialized if t["status"] == "running"),
+        "succeeded": sum(1 for t in serialized if t["status"] == "succeeded"),
+        "failed": sum(
+            1
+            for t in serialized
+            if t["status"] in ("failed", "circuit_broken", "cannot_downscale")
+        ),
+    }
+    return {
+        "username": current_user.username,
+        "feishu_bound": bool((current_user.feishu_open_id or "").strip()),
+        "counts": counts,
+        "tasks": serialized,
+    }
+
+
+@app.get("/api/v1/tasks/{task_id}")
+def get_user_task_detail(
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    task = _get_owned_task(db, task_id, current_user)
+    agent = db.get(Agent, task.agent_id)
+    events = list(
+        db.scalars(
+            select(TaskEvent)
+            .where(TaskEvent.task_id == task.id)
+            .order_by(TaskEvent.id.asc())
+        )
+    )
+    agent_map = {agent.id: agent} if agent is not None else {}
+    return _serialize_task_item(task, agent_map, {task.id: events}, include_logs=True)
 
 
 @app.post("/api/v1/tasks/start")
@@ -689,16 +1035,23 @@ def finish_task(
             experiment=experiment,
         )
         db.commit()
+        try:
+            redis_client.delete_task_progress(task.id)
+        except RedisError:
+            pass
         if notify_health:
             run_monitor.notify(current_user, task, notify_health)
+        notify_status = "user_not_bound"
         if current_user.feishu_open_id:
-            send_success_card(current_user.feishu_open_id, task, duration_sec, experiment)
+            sent = send_success_card(current_user.feishu_open_id, task, duration_sec, experiment)
+            notify_status = "sent" if sent else "send_failed"
         try:
             redis_client.reset_retry_count(root_task_id)
         except RedisError:
             logger.warning("Redis retry counter reset failed")
         return {
             "status": "succeeded",
+            "notify_status": notify_status,
             "awaiting_command": False,
             "retry_count": task.retry_count,
         }
@@ -732,6 +1085,10 @@ def finish_task(
         )
 
     db.commit()
+    try:
+        redis_client.delete_task_progress(task.id)
+    except RedisError:
+        pass
     if notify_health:
         run_monitor.notify(current_user, task, notify_health)
 

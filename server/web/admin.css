@@ -1,0 +1,61 @@
+.admin-login { max-width: 500px; margin: 0 auto; }
+.admin-sysbar { padding: 12px 18px; margin-bottom: 16px; }
+.admin-sysbar-items { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; font-size: 13px; color: var(--ink-secondary); }
+.admin-sysbar-item { display: inline-flex; align-items: center; gap: 6px; }
+.admin-layout {
+  display: grid;
+  grid-template-columns: minmax(285px, 340px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.admin-layout > .card { margin-bottom: 0; }
+.admin-optional { color: var(--ink-muted); font-weight: 400; margin-inline-start: 6px; }
+
+.admin-handoff {
+  margin-top: 16px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+
+.admin-handoff summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.admin-handoff ol { margin: 8px 0; padding-inline-start: 22px; font-size: 14px; }
+.admin-handoff li + li { margin-top: 7px; }
+.admin-handoff p, .admin-page .field .muted { margin-bottom: 0; }
+
+.admin-section-head { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.admin-filters { display: grid; grid-template-columns: minmax(0, 310px) minmax(0, 210px); gap: 12px; }
+
+.admin-members .table-wrap { overflow: auto; }
+.admin-scroll-hint { display: none; }
+.admin-members .mono { overflow-wrap: anywhere; }
+.admin-members th { background: var(--surface-muted); }
+.admin-user-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.admin-user-actions .btn { white-space: nowrap; }
+.admin-empty { text-align: center; border: 1px dashed var(--border); border-radius: 8px; padding: 14px; }
+.admin-empty p { margin: 4px 0 10px; }
+.admin-feedback:not(:empty) { margin: 12px 0; }
+.admin-feedback:empty { margin: 0; }
+.admin-members .admin-feedback:not(:empty) { margin-top: 0; }
+
+.admin-dialog {
+  width: min(560px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  padding: clamp(16px, 4vw, 24px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--ink);
+}
+.admin-dialog h2 { font-size: 20px; margin: 0; }
+.admin-dialog::backdrop { background: rgb(21 40 45 / 58%); }
+.admin-dialog .modal-warn { border-left: 3px solid var(--warn-border); }
+
+@media (max-width: 940px) {
+  .admin-layout { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 650px) {
+  .admin-filters { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .admin-members table { min-width: 472px; }
+  .admin-scroll-hint { display: block; }
+}

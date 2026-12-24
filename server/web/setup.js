@@ -5,14 +5,20 @@
     win: {
       cmd: "python -m pip install -U devcompanion-client",
       note: "在 Windows PowerShell 中，请切换到运行训练脚本的同一 Python / Conda 环境执行。",
+      tip: "如果安装后终端提示找不到 devcompanion，可直接用 python -m devcompanion_client.cli 替代 devcompanion。",
+      idePlaceholder: "例如 D:\\Anaconda3\\python.exe",
     },
     linux: {
       cmd: "python3 -m pip install -U devcompanion-client",
-      note: "在 Linux 训练机中，请激活对应的 Conda / venv 环境后执行。",
+      note: "在 Linux 训练机中，请激活对应的 Conda / venv 环境后执行（请使用 devcompanion 命令，避免与 /usr/bin/dc 混淆）。",
+      tip: "如果安装后终端提示找不到 devcompanion，可直接用 python3 -m devcompanion_client.cli 替代 devcompanion。",
+      idePlaceholder: "例如 /opt/conda/envs/train/bin/python",
     },
     mac: {
       cmd: "python3 -m pip install -U devcompanion-client",
-      note: "在 macOS 终端中，请激活对应的虚拟环境后执行（如使用别名注意不要与 /usr/bin/dc 混淆）。",
+      note: "在 macOS 终端中，请激活虚拟环境后执行（勿用 /usr/bin/dc 别名；纯 CPU 训练如需启用假死告警，可设置 DC_HANG_UNKNOWN_POLICY=cpu_only）。",
+      tip: "如果安装后终端提示找不到 devcompanion，可直接用 python3 -m devcompanion_client.cli 替代 devcompanion。",
+      idePlaceholder: "例如 /Users/you/miniconda3/envs/train/bin/python",
     },
   };
 
@@ -22,11 +28,16 @@
   const agentNameInput = document.getElementById("agent-name-input");
   const installCmdEl = document.getElementById("install-cmd");
   const installNoteEl = document.getElementById("install-note");
+  const installTipEl = document.getElementById("install-tip");
   const cmdLoginEl = document.getElementById("cmd-login");
   const cmdRunEl = document.getElementById("cmd-run");
   const verifyStatusEl = document.getElementById("verify-status");
   const testCardStatusEl = document.getElementById("test-card-status");
   const envStatusEl = document.getElementById("env-status");
+  const ideStatusEl = document.getElementById("ide-status");
+  const idePythonInput = document.getElementById("ide-python");
+  const directModeCheck = document.getElementById("direct-mode-check");
+  const copyBindBtn = document.getElementById("btn-copy-bind");
   const toastEl = document.getElementById("toast");
 
   let toastTimer = null;
@@ -51,11 +62,127 @@
     return (apiTokenInput.value || "").trim();
   }
 
+  function trainingCommand() {
+    return runCmdInput.value.trim() || "python train.py";
+  }
+
   function refreshCommands() {
     const url = cleanUrl();
-    const runCmd = (runCmdInput.value || "").trim() || "python train.py";
-    cmdLoginEl.textContent = "devcompanion login --server-url " + url;
-    cmdRunEl.textContent = "devcompanion run -- " + runCmd;
+    const directFlag = directModeCheck && directModeCheck.checked ? " --direct" : "";
+    const agent = (agentNameInput.value || "").trim().replace(/[\r\n]/g, "");
+    const agentFlag = agent && !/\s/.test(agent) ? " --agent-name " + agent : "";
+    cmdLoginEl.textContent = "devcompanion login --server-url " + url + agentFlag + directFlag;
+    cmdRunEl.textContent = "devcompanion run -- " + trainingCommand();
+  }
+
+  function downloadText(filename, content, type) {
+    const blobUrl = URL.createObjectURL(new Blob([content], { type: type + ";charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(function () {
+      URL.revokeObjectURL(blobUrl);
+    }, 1000);
+  }
+
+  function trainingArguments(command) {
+    const argv = [];
+    const fragments = /"[^"]*"|'[^']*'|[^\s"'|&;<>\x60$]+|\s+|./gs;
+    let argument = null;
+    for (const [fragment] of command.matchAll(fragments)) {
+      if (/^\s/.test(fragment)) {
+        if (argument !== null) argv.push(argument);
+        argument = null;
+        continue;
+      }
+      if (/^["'].*["']$/.test(fragment)) {
+        argument = (argument ?? "") + fragment.slice(1, -1);
+      } else if (/^["'|&;<>\x60$]$/.test(fragment)) {
+        throw new Error("请输入一条可直接运行的命令。请检查引号，并移除管道、重定向或 Shell 表达式。");
+      } else {
+        argument = (argument ?? "") + fragment;
+      }
+    }
+    if (argument !== null) argv.push(argument);
+    if (!argv[0]) throw new Error("请在上方填写训练命令。");
+    return argv;
+  }
+
+  function pycharmArgument(value) {
+    const escaped = value.replace(/"/g, '\\"');
+    if (value && !/[\s|]/.test(value)) return escaped;
+    // Keep trailing backslashes outside the quotes so the closing quote is parsed correctly.
+    const tail = escaped.match(/\\*$/)[0];
+    return '"' + escaped.slice(0, escaped.length - tail.length) + '"' + tail;
+  }
+
+  function escapeXml(value) {
+    const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+    return value.replace(/[&<>"]/g, (char) => entities[char]);
+  }
+
+  function exportIdeConfig(ide) {
+    const python = idePythonInput.value.trim().replace(/^"([^"]+)"$/, "$1");
+    let argv;
+    try {
+      if (!/^(?:[a-z]:[\\/]|\\\\|\/)/i.test(python) || /["\x00-\x1f]/.test(python)) {
+        throw new Error("请填写训练环境 Python 的完整路径。");
+      }
+      argv = trainingArguments(trainingCommand());
+    } catch (err) {
+      setStatus(ideStatusEl, "warn", [err.message]);
+      return;
+    }
+    if (/^python(?:3)?(?:\.exe)?$/i.test(argv[0])) argv[0] = python;
+    const args = ["run", "--", ...argv];
+    const moduleName = "devcompanion_client.cli";
+    const name = "DevCompanion 训练";
+
+    if (ide === "vscode") {
+      const config = {
+        version: "2.0.0",
+        tasks: [{
+          label: name,
+          type: "process",
+          command: python,
+          args: ["-m", moduleName, ...args],
+          options: { cwd: "${workspaceFolder}" },
+          problemMatcher: [],
+        }],
+      };
+      downloadText("tasks.json", JSON.stringify(config, null, 2) + "\n", "application/json");
+      setStatus(ideStatusEl, "ok", [
+        "将 tasks.json 放到训练项目的 .vscode 目录。如果已有 tasks.json，将新任务加入现有的 tasks 数组。",
+        "在 VS Code 打开训练项目，选择 Tasks: Run Task → DevCompanion 训练。",
+      ]);
+      return;
+    }
+
+    const options = {
+      SDK_HOME: python,
+      IS_MODULE_SDK: "false",
+      WORKING_DIRECTORY: "$PROJECT_DIR$",
+      SCRIPT_NAME: moduleName,
+      MODULE_MODE: "true",
+      PARAMETERS: args.map(pycharmArgument).join(" "),
+    };
+    const xml = [
+      '<component name="ProjectRunConfigurationManager">',
+      '  <configuration default="false" name="' + name + '" type="PythonConfigurationType" factoryName="Python">',
+      ...Object.entries(options).map(([key, value]) => '    <option name="' + key + '" value="' + escapeXml(value) + '" />'),
+      '    <method v="2" />',
+      '  </configuration>',
+      '</component>',
+      '',
+    ].join("\n");
+    downloadText("DevCompanion.run.xml", xml, "application/xml");
+    setStatus(ideStatusEl, "ok", [
+      "将 DevCompanion.run.xml 放到训练项目的 .run 目录，在 PyCharm 选择 DevCompanion 训练并运行。",
+      "如果 PyCharm 提示解释器未配置，请在 Edit Configurations 中选择已安装 DevCompanion 的训练环境。",
+    ]);
   }
 
   function setStatus(container, level, lines, kvPairs) {
@@ -121,6 +248,12 @@
       const snippet = INSTALL_SNIPPETS[btn.dataset.os] || INSTALL_SNIPPETS.win;
       installCmdEl.textContent = snippet.cmd;
       installNoteEl.textContent = snippet.note;
+      if (installTipEl && snippet.tip) {
+        installTipEl.textContent = snippet.tip;
+      }
+      if (idePythonInput && snippet.idePlaceholder) {
+        idePythonInput.placeholder = snippet.idePlaceholder;
+      }
     });
   });
 
@@ -144,6 +277,26 @@
 
   serverUrlInput.addEventListener("input", refreshCommands);
   runCmdInput.addEventListener("input", refreshCommands);
+  agentNameInput.addEventListener("input", refreshCommands);
+  if (directModeCheck) {
+    directModeCheck.addEventListener("change", refreshCommands);
+  }
+  document.getElementById("btn-vscode").addEventListener("click", () => exportIdeConfig("vscode"));
+  document.getElementById("btn-pycharm").addEventListener("click", () => exportIdeConfig("pycharm"));
+
+  if (copyBindBtn) {
+    copyBindBtn.addEventListener("click", function () {
+      const token = cleanToken();
+      if (!token) {
+        setStatus(testCardStatusEl, "warn", ["请先在步骤 2 粘贴你的 API Token，再一键复制飞书绑定指令。"]);
+        return;
+      }
+      copyText("bind " + token);
+      setStatus(testCardStatusEl, "ok", [
+        "已复制完整的飞书绑定指令（bind <你的Token>）。请打开飞书私聊团队机器人直接粘贴发送。",
+      ]);
+    });
+  }
 
   // Step 2: Verify health + whoami
   const verifyBtn = document.getElementById("btn-verify");
@@ -290,17 +443,7 @@
     }
     lines.push("");
 
-    const blob = new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" });
-    const blobUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = blobUrl;
-    link.download = ".env";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(function () {
-      URL.revokeObjectURL(blobUrl);
-    }, 1000);
+    downloadText(".env", lines.join("\n"), "text/plain");
 
     setStatus(envStatusEl, "ok", [
       "已在浏览器本地生成 .env 文件（不经过服务端保存）。",

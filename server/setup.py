@@ -41,6 +41,8 @@ def render_env_content(
     feishu_app_secret: str,
     postgres_password: str,
     redis_password: str,
+    admin_token: str = "",
+    public_url: str = "",
     bitable_app_token: str = "",
     bitable_table_id: str = "",
     llm_api_key: str = "",
@@ -73,6 +75,11 @@ def render_env_content(
         "REDIS_PORT=6379",
         f"REDIS_PASSWORD={_sanitize_env_value(redis_password)}",
         "REDIS_DB=0",
+        "",
+        "# Web 管理控制台（/admin 与 /api/v1/admin/*）",
+        f"DC_ADMIN_TOKEN={_sanitize_env_value(admin_token)}",
+        "DC_ADMIN_LOCAL_HOST_ONLY=true",
+        f"DC_PUBLIC_URL={_sanitize_env_value(public_url).rstrip('/')}",
         "",
     ]
     return "\n".join(lines)
@@ -194,11 +201,13 @@ def main(argv: list[str] | None = None) -> int:
 
     postgres_password = secrets.token_urlsafe(24)
     redis_password = secrets.token_urlsafe(24)
+    admin_token = secrets.token_urlsafe(32)
     content = render_env_content(
         feishu_app_id=feishu_app_id,
         feishu_app_secret=feishu_app_secret,
         postgres_password=postgres_password,
         redis_password=redis_password,
+        admin_token=admin_token,
         bitable_app_token=bitable_app_token,
         bitable_table_id=bitable_table_id,
         llm_api_key=llm_api_key,
@@ -207,11 +216,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     _write_secure_file(target, content)
     print(f"[setup] 配置已生成：{target}", flush=True)
-    print("[setup] 数据库与 Redis 已自动配置强随机密码。", flush=True)
+    print("[setup] 数据库密码、Redis 密码与 Web 管理员 Token（DC_ADMIN_TOKEN）均已自动生成。", flush=True)
     print(
         "[setup] 下一步：\n"
         "  1. 一键启动全栈服务：docker compose --profile full up -d --build\n"
-        "  2. 为成员创建账号：  python -m server.manage_users create <用户名> --server-url <网关地址>",
+        "  2. 本机打开管理台：  http://127.0.0.1:8000/admin（使用 .env 中的 DC_ADMIN_TOKEN 登录）\n"
+        "  3. 或用 CLI 开户：   python -m server.manage_users create <用户名> --server-url <网关地址>",
         flush=True,
     )
     return 0

@@ -4,118 +4,163 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DevCompanion · 成员接入向导</title>
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v={{asset_revision}}">
+  <script src="/static/particle-background.js?v={{asset_revision}}" defer></script>
 </head>
 <body>
-  <main class="container">
-    <header class="header">
-      <div>
-        <h1 class="brand">DevCompanion 成员接入向导</h1>
-        <p class="subtitle">无需修改训练代码：安装客户端、验证连接与飞书绑定、一键生成运行命令。</p>
-      </div>
-      <nav class="nav-links">
-        <a href="/setup" class="active">接入向导</a>
+  <canvas id="particle-background" aria-hidden="true" hidden></canvas>
+  <header class="site-header">
+    <div class="shell site-header-inner">
+      <a class="product-name" href="/setup">DevCompanion</a>
+      <nav class="nav-links" aria-label="站点导航">
+        <a href="/setup" aria-current="page">成员接入向导</a>
+        <a href="/tasks">我的任务</a>
         <a href="/admin">管理控制台</a>
       </nav>
+    </div>
+  </header>
+  <main class="container">
+    <header class="page-intro">
+      <h1 class="brand">成员接入向导</h1>
+      <p class="subtitle">按以下步骤连接训练机、验证飞书通知，再用原来的训练命令启动任务。</p>
     </header>
 
-    <section class="card">
-      <div class="step-head">
-        <span class="step-num">1</span>
-        <h2>在训练机安装或升级客户端</h2>
-      </div>
-      <p class="muted">需要 Python 3.10+。参数 <code>-U</code> 会自动把旧版本升级到最新稳定版。</p>
-      <div class="tabs" role="tablist" aria-label="操作系统">
-        <button type="button" class="tab-btn active" data-os="win">Windows PowerShell</button>
-        <button type="button" class="tab-btn" data-os="linux">Linux</button>
-        <button type="button" class="tab-btn" data-os="mac">macOS</button>
-      </div>
-      <div class="code-row">
-        <pre class="code-box" id="install-cmd">python -m pip install -U devcompanion-client</pre>
-        <button type="button" class="btn btn-secondary" data-copy-target="install-cmd">复制命令</button>
-      </div>
-      <p class="muted" id="install-note">在运行训练脚本的同一 Python / Conda 虚拟环境中执行。</p>
-    </section>
+    <div class="setup-layout">
+      <nav class="step-nav" aria-label="接入步骤">
+        <p>接入步骤</p>
+        <ol>
+          <li><a href="#install">安装客户端</a></li>
+          <li><a href="#verify">验证连接</a></li>
+          <li><a href="#feishu">测试飞书</a></li>
+          <li><a href="#run">运行训练</a></li>
+        </ol>
+      </nav>
+      <div class="setup-steps">
+        <section class="card" id="install">
+          <div class="step-head">
+            <span class="step-num">1</span>
+            <h2>在训练机安装或升级客户端</h2>
+          </div>
+          <p class="muted">需要 Python 3.10+。参数 <code>-U</code> 会自动把旧版本升级到最新稳定版。</p>
+          <div class="tabs" role="tablist" aria-label="操作系统">
+            <button type="button" class="tab-btn active" data-os="win">Windows PowerShell</button>
+            <button type="button" class="tab-btn" data-os="linux">Linux</button>
+            <button type="button" class="tab-btn" data-os="mac">macOS</button>
+          </div>
+          <div class="code-row">
+            <pre class="code-box" id="install-cmd">python -m pip install -U devcompanion-client</pre>
+            <button type="button" class="btn btn-secondary" data-copy-target="install-cmd">复制命令</button>
+          </div>
+          <p class="muted" id="install-note">在运行训练脚本的同一 Python / Conda 虚拟环境中执行。</p>
+          <p class="muted" id="install-tip">如果安装后终端提示找不到 <code>devcompanion</code>，可直接用 <code>python -m devcompanion_client.cli</code> 替代 <code>devcompanion</code>。</p>
+        </section>
 
-    <section class="card">
-      <div class="step-head">
-        <span class="step-num">2</span>
-        <h2>连接网关并验证身份</h2>
-      </div>
-      <p class="muted">API Token 仅在当前页面内存中用于验证，不会写入 URL，也不会存入浏览器本地存储。</p>
-      <div class="grid-2">
-        <div class="field">
-          <label for="server-url">网关地址</label>
-          <input id="server-url" type="url" placeholder="https://example.org" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="api-token">你的 API Token</label>
-          <input id="api-token" type="password" placeholder="粘贴管理员发放的 Token" autocomplete="off" spellcheck="false">
-        </div>
-      </div>
-      <div class="actions">
-        <button type="button" class="btn" id="btn-verify">验证连接与身份</button>
-        <button type="button" class="btn btn-secondary" id="btn-toggle-token">显示 Token</button>
-      </div>
-      <div id="verify-status" class="status-box hidden" aria-live="polite"></div>
-    </section>
+        <section class="card" id="verify">
+          <div class="step-head">
+            <span class="step-num">2</span>
+            <h2>连接网关并验证身份</h2>
+          </div>
+          <p class="muted">API Token 仅在当前页面内存中用于验证，不会写入 URL，也不会存入浏览器本地存储。</p>
+          <div class="grid-2">
+            <div class="field">
+              <label for="server-url">网关地址</label>
+              <input id="server-url" type="url" placeholder="https://example.org" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="api-token">你的 API Token</label>
+              <input id="api-token" type="password" placeholder="粘贴管理员发放的 Token" autocomplete="off" spellcheck="false">
+            </div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn" id="btn-verify">验证连接与身份</button>
+            <button type="button" class="btn btn-secondary" id="btn-toggle-token">显示 Token</button>
+          </div>
+          <div id="verify-status" class="status-box hidden" aria-live="polite"></div>
+        </section>
 
-    <section class="card">
-      <div class="step-head">
-        <span class="step-num">3</span>
-        <h2>发送测试卡片验证飞书</h2>
-      </div>
-      <p class="muted">首次使用请先在飞书私聊团队机器人发送 <code>bind &lt;你的API Token&gt;</code>，再点下方按钮确认手机可收到消息。</p>
-      <div class="actions">
-        <button type="button" class="btn" id="btn-test-card">发测试卡片验证飞书</button>
-      </div>
-      <div id="test-card-status" class="status-box hidden" aria-live="polite"></div>
-    </section>
+        <section class="card" id="feishu">
+          <div class="step-head">
+            <span class="step-num">3</span>
+            <h2>绑定飞书并发送测试通知</h2>
+          </div>
+          <p class="muted">首次使用请先在飞书私聊团队机器人发送绑定指令（不要带尖括号），看到“绑定成功”后再点测试通知。也可发 <code>status</code> 随时查看运行中的训练进度。</p>
+          <div class="actions">
+            <button type="button" class="btn btn-secondary" id="btn-copy-bind">一键复制飞书绑定指令</button>
+            <button type="button" class="btn" id="btn-test-card">发测试卡片验证飞书</button>
+          </div>
+          <div id="test-card-status" class="status-box hidden" aria-live="polite"></div>
+        </section>
 
-    <section class="card">
-      <div class="step-head">
-        <span class="step-num">4</span>
-        <h2>生成运行命令或下载本地 .env</h2>
-      </div>
-      <div class="grid-2">
-        <div class="field">
-          <label for="run-cmd-input">你的运行命令（可选）</label>
-          <input id="run-cmd-input" type="text" value="python train.py" placeholder="例如：python train.py --batch-size 64">
-        </div>
-        <div class="field">
-          <label for="agent-name-input">本机显示名称（可选，留空用主机名）</label>
-          <input id="agent-name-input" type="text" placeholder="例如：lab-gpu-01">
-        </div>
-      </div>
+        <section class="card" id="run">
+          <div class="step-head">
+            <span class="step-num">4</span>
+            <h2>生成运行命令或 IDE 一键配置</h2>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="run-cmd-input">你的运行命令（可选）</label>
+              <input id="run-cmd-input" type="text" value="python train.py" placeholder="例如：python train.py --batch-size 64">
+            </div>
+            <div class="field">
+              <label for="agent-name-input">本机显示名称（可选，留空用主机名）</label>
+              <input id="agent-name-input" type="text" placeholder="例如：lab-gpu-01">
+            </div>
+          </div>
 
-      <hr class="divider">
-      <p><strong>方式 A（推荐）：一次登录，全局生效</strong></p>
-      <p class="muted">在训练机执行 <code>login</code> 后，任意目录和新开终端都可直接运行 <code>devcompanion run</code>。</p>
-      <div class="code-row">
-        <pre class="code-box" id="cmd-login"></pre>
-        <button type="button" class="btn btn-secondary" data-copy-target="cmd-login">复制</button>
-      </div>
-      <div class="code-row">
-        <pre class="code-box" id="cmd-doctor">devcompanion doctor --test-card</pre>
-        <button type="button" class="btn btn-secondary" data-copy-target="cmd-doctor">复制</button>
-      </div>
-      <div class="code-row">
-        <pre class="code-box" id="cmd-run"></pre>
-        <button type="button" class="btn btn-secondary" data-copy-target="cmd-run">复制</button>
-      </div>
+          <hr class="divider">
+          <h3>方式 A · 登录后运行（推荐，一次登录全局可用）</h3>
+          <p class="muted">在训练机执行 <code>login</code> 后，任意目录和新开终端都可直接运行 <code>devcompanion run</code>。</p>
+          <label class="inline-check">
+            <input type="checkbox" id="direct-mode-check">
+            <span>忽略系统代理直连网关（<code>--direct</code>，校园网或开代理报超时时勾选）</span>
+          </label>
+          <div class="code-row">
+            <pre class="code-box" id="cmd-login"></pre>
+            <button type="button" class="btn btn-secondary" data-copy-target="cmd-login">复制</button>
+          </div>
+          <div class="code-row">
+            <pre class="code-box" id="cmd-doctor">devcompanion doctor --test-card</pre>
+            <button type="button" class="btn btn-secondary" data-copy-target="cmd-doctor">复制</button>
+          </div>
+          <div class="code-row">
+            <pre class="code-box" id="cmd-run"></pre>
+            <button type="button" class="btn btn-secondary" data-copy-target="cmd-run">复制</button>
+          </div>
 
-      <hr class="divider">
-      <p><strong>方式 B（不想敲登录）：在浏览器本地生成并下载 .env</strong></p>
-      <p class="muted">文件完全在浏览器本地生成，不经过服务端落盘。放到训练项目根目录即可直接运行 <code>devcompanion run -- ...</code>。</p>
-      <p class="muted">配置读取优先级：<strong>进程环境变量 &gt; 当前目录 .env &gt; 用户级配置文件 &gt; 默认值</strong>。</p>
-      <div class="actions">
-        <button type="button" class="btn btn-secondary" id="btn-download-env">本地生成并下载 .env</button>
+          <details class="alt-block">
+            <summary>备选方案 · 下载项目级 .env 文件（适合按项目单独配置）</summary>
+            <p class="muted">文件完全在浏览器本地生成，不经过服务端落盘。放到训练项目根目录即可直接运行 <code>devcompanion run -- ...</code>。</p>
+            <p class="muted">配置读取优先级：<strong>进程环境变量 &gt; 当前目录 .env &gt; 用户级配置文件 &gt; 默认值</strong>。</p>
+            <div class="actions">
+              <button type="button" class="btn btn-secondary" id="btn-download-env">本地生成并下载 .env</button>
+            </div>
+            <div id="env-status" class="status-box hidden" aria-live="polite"></div>
+          </details>
+
+          <hr class="divider">
+          <h3>在 IDE 中一键运行（VS Code / PyCharm）</h3>
+          <p class="muted">沿用上方的训练命令。带空格的路径或参数请用引号包住。包含管道、重定向或多条命令时，请继续在终端运行。</p>
+          <div class="field">
+            <label for="ide-python">训练环境的 Python 完整路径</label>
+            <input id="ide-python" type="text" placeholder="例如 D:\Anaconda3\python.exe" spellcheck="false">
+          </div>
+          <p class="muted">在训练环境的终端运行 <code>python -c "import sys; print(sys.executable)"</code>，把输出填到上面。已完成 <code>login</code> 或放好本地 <code>.env</code> 均可生效，导出文件不含 Token。</p>
+          <div class="actions">
+            <button type="button" class="btn btn-secondary" id="btn-vscode">生成 VS Code 任务</button>
+            <button type="button" class="btn btn-secondary" id="btn-pycharm">生成 PyCharm 运行配置</button>
+          </div>
+          <div id="ide-status" class="status-box hidden" aria-live="polite"></div>
+
+          <hr class="divider">
+          <p class="muted">配置完成后，可随时在 <a href="/tasks">我的任务</a> 页面查看实时指标和历史实验记录，或在飞书私聊机器人发送 <code>status</code> 查询进度。</p>
+        </section>
       </div>
-      <div id="env-status" class="status-box hidden" aria-live="polite"></div>
-    </section>
+    </div>
   </main>
 
+{{site_footer}}
+
   <div id="toast" class="toast hidden" role="status"></div>
-  <script src="/static/setup.js" defer></script>
+  <script src="/static/setup.js?v={{asset_revision}}" defer></script>
 </body>
 </html>

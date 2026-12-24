@@ -81,3 +81,12 @@ def rotate_user_token(db: Session, username: str) -> tuple[dict[str, Any], str]:
     user.api_token_hash = hash_api_token(token)
     db.commit()
     return serialize_user(user), token
+
+
+def unbind_user_feishu(db: Session, username: str) -> dict[str, Any]:
+    user = db.scalar(select(User).where(User.username == username))
+    if user is None:
+        raise UserNotFoundError(f"找不到账号：{username}")
+    user.feishu_open_id = None
+    db.commit()
+    return serialize_user(user)

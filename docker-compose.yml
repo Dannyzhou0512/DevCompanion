@@ -19,6 +19,7 @@ x-server-env: &server-env
   MAX_AUTO_RETRIES: ${MAX_AUTO_RETRIES:-2}
   DC_ADMIN_TOKEN: ${DC_ADMIN_TOKEN:-}
   DC_ADMIN_LOCAL_HOST_ONLY: ${DC_ADMIN_LOCAL_HOST_ONLY:-true}
+  DC_PUBLIC_URL: ${DC_PUBLIC_URL:-}
 
 services:
   postgres:
@@ -90,6 +91,11 @@ services:
       gateway:
         condition: service_healthy
     command: ["python", "-m", "server.feishu_worker"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -d /proc/1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
   outbox-worker:
@@ -103,6 +109,11 @@ services:
       gateway:
         condition: service_healthy
     command: ["python", "-m", "server.outbox_worker"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -d /proc/1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
 volumes:

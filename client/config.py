@@ -28,6 +28,7 @@ class ClientConfig:
     api_token: str
     agent_name: str
     hostname: str
+    trust_env: bool = True
 
 
 @dataclass(frozen=True)
@@ -63,7 +64,7 @@ def get_config_path() -> Path:
     return base / "devcompanion" / "config.json"
 
 
-def read_user_config(path: Path | None = None) -> dict[str, str]:
+def read_user_config(path: Path | None = None) -> dict[str, object]:
     target = path or get_config_path()
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
@@ -71,11 +72,13 @@ def read_user_config(path: Path | None = None) -> dict[str, str]:
         return {}
     if not isinstance(raw, dict):
         return {}
-    result: dict[str, str] = {}
+    result: dict[str, object] = {}
     for key in ("server_url", "api_token", "agent_name"):
         value = raw.get(key)
         if isinstance(value, str):
             result[key] = value
+    if isinstance(raw.get("trust_env"), bool):
+        result["trust_env"] = raw["trust_env"]
     return result
 
 
@@ -84,6 +87,8 @@ def save_user_config(
     api_token: str,
     agent_name: str = "",
     path: Path | None = None,
+    *,
+    trust_env: bool | None = None,
 ) -> Path:
     if not validate_token(api_token):
         raise ValueError("DC_API_TOKEN 格式无效")
@@ -93,13 +98,15 @@ def save_user_config(
     if os.name != "nt":
         os.chmod(parent, 0o700)
 
-    payload: dict[str, str] = {
+    payload: dict[str, object] = {
         "server_url": normalize_server_url(server_url),
         "api_token": api_token,
     }
     cleaned_agent = agent_name.strip()
     if cleaned_agent:
         payload["agent_name"] = cleaned_agent
+    if trust_env is False:
+        payload["trust_env"] = False
 
     content = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     tmp_path = parent / f".config.{uuid.uuid4().hex}.tmp"
@@ -155,29 +162,43 @@ def _pick_value(
     return default, default_source
 
 
+def _parse_bool_flag(raw: object) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in {"0", "false", "no", "off"}:
+            return False
+        if cleaned in {"1", "true", "yes", "on"}:
+            return True
+    return None
+
+
 def resolve_config(*, require_token: bool = True) -> ResolvedConfig:
     pre_server = os.environ.get("DC_SERVER_URL")
     pre_token = os.environ.get("DC_API_TOKEN")
     pre_agent = os.environ.get("DC_AGENT_NAME")
+    pre_trust_env = os.environ.get("DC_TRUST_ENV")
 
     load_dotenv(Path.cwd() / ".env")
 
     post_server = os.environ.get("DC_SERVER_URL")
     post_token = os.environ.get("DC_API_TOKEN")
     post_agent = os.environ.get("DC_AGENT_NAME")
+    post_trust_env = os.environ.get("DC_TRUST_ENV")
 
     cfg_path = get_config_path()
     user_cfg = read_user_config(cfg_path)
 
     server_raw, server_source = _pick_value(
-        pre_server, post_server, user_cfg.get("server_url"), DEFAULT_SERVER_URL, "default"
+        pre_server, post_server, str(user_cfg.get("server_url") or ""), DEFAULT_SERVER_URL, "default"
     )
     server_url = normalize_server_url(server_raw)
 
     token, token_source = _pick_value(
         pre_token,
         post_token,
-        user_cfg.get("api_token"),
+        str(user_cfg.get("api_token") or ""),
         "",
         "missing",
         strip_value=False,
@@ -185,8 +206,15 @@ def resolve_config(*, require_token: bool = True) -> ResolvedConfig:
 
     hostname = socket.gethostname()
     agent_name, agent_source = _pick_value(
-        pre_agent, post_agent, user_cfg.get("agent_name"), hostname, "hostname"
+        pre_agent, post_agent, str(user_cfg.get("agent_name") or ""), hostname, "hostname"
     )
+
+    trust_env = True
+    for candidate in (pre_trust_env, post_trust_env, user_cfg.get("trust_env")):
+        parsed = _parse_bool_flag(candidate)
+        if parsed is not None:
+            trust_env = parsed
+            break
 
     token_valid = validate_token(token)
     if require_token:
@@ -213,6 +241,7 @@ def resolve_config(*, require_token: bool = True) -> ResolvedConfig:
             api_token=token,
             agent_name=agent_name,
             hostname=hostname,
+            trust_env=trust_env,
         ),
         server_url_source=server_source,
         token_source=token_source,

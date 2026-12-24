@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "devcompanion-client"
-version = "1.2.0"
+dynamic = ["version"]
 description = "Lightweight CLI client for DevCompanion: local secret scrubbing, hang detection and remote experiment control."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,6 +30,9 @@ Repository = "https://github.com/Dannyzhou0512/DevCompanion"
 [project.scripts]
 dc = "devcompanion_client.cli:main"
 devcompanion = "devcompanion_client.cli:main"
+
+[tool.hatch.version]
+path = "client/__init__.py"
 
 [tool.hatch.build.targets.sdist]
 only-include = ["client"]

@@ -135,6 +135,68 @@ def rule_based_diagnosis(
             "source": "rule_fallback",
         }
 
+    if "no space left on device" in lower or "disk quota exceeded" in lower:
+        return {
+            "error_type": "RUNTIME_ERROR",
+            "root_cause": "磁盘空间不足（No space left on device），无法继续写入检查点或缓存文件。",
+            "suggestion": "清理旧 checkpoint / 缓存目录或切换输出路径到剩余空间充足的磁盘后再重启训练。",
+            "recommended_action": "manual_check",
+            "recommended_batch_size": None,
+            "source": "rule_fallback",
+        }
+
+    if (
+        "nccl" in lower
+        and any(kw in lower for kw in ("timeout", "watchdog", "unhandled system error", "remote process exited"))
+    ) or "distributeddataparallel" in lower and "timeout" in lower:
+        return {
+            "error_type": "RUNTIME_ERROR",
+            "root_cause": f"多卡分布式通信异常（NCCL / DDP）：{_last_error_line(text)}",
+            "suggestion": "检查各卡负载是否不均、是否存在单卡提前报错或网络接口配置问题，必要时适当增大分布式超时时间。",
+            "recommended_action": "manual_check",
+            "recommended_batch_size": None,
+            "source": "rule_fallback",
+        }
+
+    if "device-side assert triggered" in lower or "illegal memory access" in lower:
+        return {
+            "error_type": "RUNTIME_ERROR",
+            "root_cause": f"CUDA 核函数越界或非法显存访问：{_last_error_line(text)}",
+            "suggestion": "常见原因是标签类别超出 num_classes、索引越界或词表大小不匹配。可用 CUDA_LAUNCH_BLOCKING=1 重跑定位精确报错行。",
+            "recommended_action": "manual_check",
+            "recommended_batch_size": None,
+            "source": "rule_fallback",
+        }
+
+    if any(
+        kw in lower
+        for kw in (
+            "mat1 and mat2 shapes cannot be multiplied",
+            "size of tensor",
+            "shape mismatch",
+            "expected input",
+            "shapes cannot be multiplied",
+        )
+    ):
+        return {
+            "error_type": "RUNTIME_ERROR",
+            "root_cause": f"张量维度/形状不匹配：{_last_error_line(text)}",
+            "suggestion": "核对数据预处理输出维度、batch 维度顺序与模型首层/全连接层输入维度配置。",
+            "recommended_action": "manual_check",
+            "recommended_batch_size": None,
+            "source": "rule_fallback",
+        }
+
+    if re.search(r"\b(?:loss|grad(?:ient)?)\b.{0,24}\b(?:nan|inf)\b|\b(?:nan|inf)\b.{0,24}\b(?:loss|grad(?:ient)?)\b", lower):
+        return {
+            "error_type": "RUNTIME_ERROR",
+            "root_cause": f"训练出现数值溢出（Loss/梯度为 NaN 或 Inf）：{_last_error_line(text)}",
+            "suggestion": "尝试降低学习率（lr）、开启梯度裁剪（grad clip）、检查输入数据中是否存在 NaN，或从 FP16 切换至 BF16/FP32。",
+            "recommended_action": "manual_check",
+            "recommended_batch_size": None,
+            "source": "rule_fallback",
+        }
+
     if "traceback" in lower or "error" in lower or "exception" in lower:
         return {
             "error_type": "RUNTIME_ERROR",

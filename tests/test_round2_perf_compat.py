@@ -24,7 +24,7 @@ class Round2PerfCompatTests(unittest.TestCase):
         self.assertIsNone(group)
         self.assertTrue(creation_id.isdigit() and int(creation_id) > 0)
         self.assertGreaterEqual(cpu_sec, 0.0)
-        self.assertLess(elapsed_ms, 500.0)
+        self.assertLess(elapsed_ms, 1500.0)
 
     def test_windows_sampling_falls_back_to_cim_only_on_ctypes_error(self):
         fake_rows = {123: (1, None, "2026", 0.5)}

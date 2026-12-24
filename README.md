@@ -26,8 +26,8 @@ devcompanion run -- python train.py --batch-size 64
 
 客户端需要 **Python 3.10+**。如果团队还没有网关，从[服务端部署](#服务端部署)开始。
 
-1. 向管理员领取网关地址、本人专用的 API Token 和团队机器人入口。
-2. 在飞书**私聊**机器人，发送 `bind <你的API Token>`（换成本人的 Token，去掉尖括号），再发送 `ping` 确认回复中的账号名。
+1. 向管理员领取网关地址、本人专用的 API Token 和团队机器人入口（也可直接打开团队网关的 `/setup` 网页向导按步骤引导完成，支持一键生成 VS Code / PyCharm 配置）。
+2. 在飞书**私聊**机器人，发送 `bind <你的API Token>`（换成本人的 Token，去掉尖括号），再发送 `ping` 确认账号名；运行训练期间可随时发送 `status` 查看当前进度与最新指标。
 3. 在训练机安装客户端并完成一次性登录与自检：
 
 ```sh
@@ -36,7 +36,9 @@ devcompanion login
 devcompanion doctor --test-card
 ```
 
-`devcompanion login` 会交互式提示输入网关地址和 API Token（输入隐藏），校验通过后保存到本机用户级配置（POSIX 权限 `0600`）。之后在任意目录、新开任何终端都可直接运行，无需重复设置环境变量。需要退出本机登录可执行 `devcompanion logout`。
+`devcompanion login` 会交互式提示输入网关地址和 API Token（输入隐藏），校验通过后保存到本机用户级配置（POSIX 权限 `0600`）。如训练机设置了系统代理导致连接内网/隧道网关超时，可改用 `devcompanion login --direct` 或设置 `DC_TRUST_ENV=0` 直连网关。之后在任意目录、新开任何终端都可直接运行，无需重复设置环境变量。需要退出本机登录可执行 `devcompanion logout`。
+
+日常训练期间，成员也可以打开网关的 `/tasks`（**我的任务看板**），使用个人 API Token 查看运行中任务实时指标、历史实验对比与脱敏报错诊断。
 
 确认 `devcompanion doctor --test-card` 全部通过且手机收到测试通知后，即可直接包装训练命令：
 
@@ -78,7 +80,7 @@ devcompanion data-status '终端显示的任务 ID'
 
 | 命令或参数 | 含义与默认值 |
 | --- | --- |
-| `devcompanion login [--server-url 地址] [--agent-name 名称]` | 交互式登录并校验连通性与 Token，通过后保存到用户级配置文件。 |
+| `devcompanion login [--server-url 地址] [--agent-name 名称] [--direct]` | 交互式登录并校验连通性与 Token，通过后保存到用户级配置文件；加 `--direct` 忽略系统代理直连网关。 |
 | `devcompanion logout` | 清除本机用户级登录配置。 |
 | `devcompanion doctor [--test-card]` | 逐项自检本地配置、网关连通性、Token 鉴权和飞书绑定；加 `--test-card` 发送测试通知。 |
 | `devcompanion run [选项] -- <命令及参数>` | 在本机运行并监控子进程。`--` 后是原始 argv。 |
@@ -104,6 +106,7 @@ devcompanion data-status '终端显示的任务 ID'
 | `DC_API_TOKEN` | 必填（或通过 `login` 保存） | 管理员分配的 Token，只接受可见 ASCII 字符且不能含空白。 |
 | `DC_CONFIG_PATH` | 用户级目录 | 覆盖用户级配置文件路径。Windows 默认 `%APPDATA%/devcompanion/config.json`，POSIX 默认 `$XDG_CONFIG_HOME/devcompanion/config.json` 或 `~/.config/devcompanion/config.json`。 |
 | `DC_AGENT_NAME` | 主机名 | Agent 的显示名称。 |
+| `DC_TRUST_ENV` | 开启（`1`） | 设为 `0` 时忽略系统代理等环境变量直连网关（等价于 `login --direct`）。 |
 | `DC_HANG_TIMEOUT` | 120 秒 | 日志静默阈值，CLI 优先。 |
 | `DC_ACTIVITY_INTERVAL` | 5 秒 | 两次采样间隔，采样耗时另计，上限 60 秒。 |
 | `DC_HANG_IDLE_SAMPLES` | 3 次 | 连续低活跃样本数，范围 2–60 次。 |
@@ -128,9 +131,9 @@ docker compose --profile full up -d --build
 docker compose --profile full ps
 ```
 
-`python -m server.setup` 会自动生成强随机数据库与 Redis 密码，只必问 **飞书 App ID 和 App Secret**（多维表格与大模型均可回车跳过，后续随时补充）。若根目录已有 `.env`，向导默认拒绝静默覆盖。
+`python -m server.setup` 会自动生成强随机数据库密码、Redis 密码与 Web 管理控制台管理员 Token（`DC_ADMIN_TOKEN`），只必问 **飞书 App ID 和 App Secret**（多维表格与大模型均可回车跳过，后续随时补充）。若根目录已有 `.env`，向导默认拒绝静默覆盖。
 
-`gateway` 容器启动时会自动幂等初始化数据表并暴露 `/health` 检查；网关、飞书 Worker 和 Outbox Worker 均已配置 `restart: unless-stopped`。
+`gateway` 容器启动时会自动幂等初始化数据表并暴露 `/health` 检查、成员向导（`/`、`/setup`）、成员任务看板（`/tasks`）和本机管理员控制台（`/admin`）；网关、飞书 Worker 和 Outbox Worker 均已配置 `restart: unless-stopped`。
 
 <details>
 <summary>本地源码调试模式（仅容器跑数据库和 Redis）</summary>
@@ -189,6 +192,9 @@ python -m server.outbox_worker
 | `LLM_API_KEY` | 默认空，走服务端规则诊断。配置后才调用模型。无需鉴权的本地 Ollama 可使用本地占位值。 |
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1`。可换成兼容接口，如 `http://127.0.0.1:11434/v1`。 |
 | `LLM_MODEL` | `deepseek-chat`。本地服务应填写已安装的模型名。 |
+| `DC_ADMIN_TOKEN` | Web 管理员控制台（`/admin`）鉴权 Token。留空时管理接口默认 Fail-Closed 返回 503。 |
+| `DC_ADMIN_LOCAL_HOST_ONLY` | 默认 `true`。仅允许通过本机 `localhost` / `127.0.0.1` 打开 `/admin`，禁止通过公网隧道访问。 |
+| `DC_PUBLIC_URL` | 默认空。可选配置团队成员可访问的对外网关地址，用于在 `/admin` 中预填接入说明。 |
 
 可选模型接收有界、已脱敏的日志尾部和诊断上下文。HTTP 超时参数为 8 秒，调用或解析失败时回退规则诊断。支持 `PYTHON_DOTENV_DISABLED` 的 python-dotenv 版本可用该库级开关跳过 dotenv 加载。
 
@@ -212,7 +218,7 @@ Invoke-RestMethod -Uri 'https://devcompanion.example.org/health' -TimeoutSec 10
 
 ### 2. 给每位成员创建账号
 
-管理员在服务端直接运行成员管理命令（Docker 全栈部署时可通过 `docker compose --profile full exec gateway ...` 执行）：
+管理员可直接在本机打开 Web 管理控制台 `http://127.0.0.1:8000/admin`（使用 `.env` 中的 `DC_ADMIN_TOKEN` 登录）可视化添加成员、一键复制接入说明、查看系统状态或解绑飞书；也可在服务端直接运行成员管理命令（Docker 全栈部署时可通过 `docker compose --profile full exec gateway ...` 执行）：
 
 ```sh
 python -m server.manage_users create <用户名> --server-url https://devcompanion.example.org
@@ -225,6 +231,7 @@ python -m server.manage_users list              # 查看账号启用状态与飞
 python -m server.manage_users disable <用户名>  # 停用账号，阻止后续客户端认证和卡片操作
 python -m server.manage_users enable <用户名>   # 重新启用账号
 python -m server.manage_users rotate <用户名>   # 轮换 Token，旧 Token 立即失效
+python -m server.manage_users unbind <用户名>   # 解除飞书绑定，允许成员用新飞书号重新 bind
 ```
 
 数据库只存 Token 哈希，无法查询回原值。停用账号后，成员机器上已经启动的训练进程不会被强行中断。
@@ -291,7 +298,7 @@ python -m server.manage_users rotate <用户名>   # 轮换 Token，旧 Token �
 
 ## 已知限制与路线图
 
-**v1.2.0 的使用边界**
+**v1.3.0 的使用边界**
 
 - 有 `.aria2` 控制文件时需本机手动续传。保留分片和控制文件，核对源标识与长度后，再执行原 `aria2c -c` 命令。
 - Windows 上 `nvidia-smi pmon` 无法可靠按 PID 归因时，可能持续报告 `shared_unknown`。训练任务默认保守等待，真实空转可能不会触发通知。Windows 进程树 CPU 采样已切至原生 Win32 `ctypes` API（macOS 提供轻量 `ps` 兜底）；Linux GPU 归因和原生 `aria2c` 中断恢复仍待真机补测。
