@@ -2,6 +2,7 @@
 """飞书多维表格归档及 Outbox 投递。"""
 
 import logging
+import threading
 from datetime import datetime
 from typing import Any
 
@@ -9,6 +10,7 @@ import lark_oapi as lark
 from lark_oapi.api.bitable.v1 import AppTableRecord, CreateAppTableRecordRequest
 from sqlalchemy.orm import Session
 
+from server import config as server_config
 from server.config import (
     BITABLE_APP_TOKEN,
     BITABLE_EXPERIMENT_COLUMNS,
@@ -23,6 +25,10 @@ from server.sanitizer import sanitize_text
 BITABLE_REQUEST_TIMEOUT_SEC = 10.0
 
 logger = logging.getLogger(__name__)
+
+_CLIENT_LOCK = threading.Lock()
+_CACHED_CLIENT_KEY: tuple[str, str] | None = None
+_CACHED_CLIENT: lark.Client | None = None
 
 STATUS_LABELS = {
     "succeeded": "成功",
@@ -53,18 +59,30 @@ def _is_configured(value: str) -> bool:
 
 
 def _build_client() -> lark.Client:
-    if not _is_configured(FEISHU_APP_ID) or not _is_configured(FEISHU_APP_SECRET):
+    global _CACHED_CLIENT, _CACHED_CLIENT_KEY
+    app_id = server_config.FEISHU_APP_ID or FEISHU_APP_ID
+    app_secret = server_config.FEISHU_APP_SECRET or FEISHU_APP_SECRET
+    app_token = server_config.BITABLE_APP_TOKEN or BITABLE_APP_TOKEN
+    table_id = server_config.BITABLE_TABLE_ID or BITABLE_TABLE_ID
+    if not _is_configured(app_id) or not _is_configured(app_secret):
         raise RuntimeError("飞书应用凭证未配置或仍为占位符")
-    if not _is_configured(BITABLE_APP_TOKEN) or not _is_configured(BITABLE_TABLE_ID):
+    if not _is_configured(app_token) or not _is_configured(table_id):
         raise RuntimeError("多维表格 Token/Table ID 未配置或仍为占位符")
-    return (
-        lark.Client.builder()
-        .app_id(FEISHU_APP_ID)
-        .app_secret(FEISHU_APP_SECRET)
-        .timeout(BITABLE_REQUEST_TIMEOUT_SEC)
-        .log_level(lark.LogLevel.ERROR)
-        .build()
-    )
+    key = (app_id, app_secret)
+    with _CLIENT_LOCK:
+        if _CACHED_CLIENT is not None and _CACHED_CLIENT_KEY == key:
+            return _CACHED_CLIENT
+        client = (
+            lark.Client.builder()
+            .app_id(app_id)
+            .app_secret(app_secret)
+            .timeout(BITABLE_REQUEST_TIMEOUT_SEC)
+            .log_level(lark.LogLevel.ERROR)
+            .build()
+        )
+        _CACHED_CLIENT = client
+        _CACHED_CLIENT_KEY = key
+        return client
 
 
 def _build_reason(

@@ -165,7 +165,9 @@
       box.append(mainLine, subLine);
       nameCell.appendChild(box);
 
-      const statusMeta = STATUS_META[task.status] || { label: task.status, style: "" };
+      const statusMeta = (task.status === "running" && task.heartbeat_stale)
+        ? { label: "心跳失联", style: "badge-warn" }
+        : (STATUS_META[task.status] || { label: task.status, style: "" });
       row.insertCell().appendChild(makeBadge(statusMeta.label, statusMeta.style));
 
       row.insertCell().appendChild(buildMetricCell(task));

@@ -28,7 +28,15 @@ from server.bitable_sync import enqueue_task_archive
 from server.db import engine, get_db
 from server.diagnoser import diagnose_failure
 from server.experiment_results import clean_results
-from server.feishu_bot import send_data_card, send_failure_card, send_success_card, send_text_message
+from server.feishu_bot import (
+    build_failure_card,
+    build_success_card,
+    patch_failure_card_receipt,
+    send_data_card,
+    send_failure_card,
+    send_success_card,
+    send_text_message,
+)
 from server.models import Agent, BitableOutbox, Task, TaskEvent, User, utcnow
 from server.redis_client import redis_client
 from server.sanitizer import sanitize_argv, sanitize_text
@@ -491,6 +499,24 @@ def _validated_root(db: Session, task: Task, provided: str | None) -> str:
     return root_id
 
 
+def _latest_card_message_id(db: Session, task_id: str) -> str | None:
+    event = db.scalar(
+        select(TaskEvent)
+        .where(
+            TaskEvent.task_id == task_id,
+            TaskEvent.event_type == "card_notified",
+        )
+        .order_by(TaskEvent.id.desc())
+        .limit(1)
+    )
+    payload = getattr(event, "payload", None)
+    if isinstance(payload, dict):
+        msg_id = payload.get("message_id")
+        if isinstance(msg_id, str) and msg_id:
+            return msg_id
+    return None
+
+
 def _latest_diagnosis(db: Session, task_id: str) -> dict[str, Any] | None:
     event = db.scalar(
         select(TaskEvent)
@@ -510,6 +536,31 @@ def _latest_diagnosis(db: Session, task_id: str) -> dict[str, Any] | None:
 
 def _is_configured(value: str) -> bool:
     return bool(value) and "请填写" not in value
+
+
+def _is_user_muted(user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    try:
+        return redis_client.is_user_muted(user_id)
+    except RedisError:
+        return False
+
+
+def _enqueue_feishu_card_retry(open_id: str, card: dict, task_id: str, kind: str) -> None:
+    try:
+        redis_client.enqueue_feishu_retry(
+            {
+                "open_id": open_id,
+                "card": card,
+                "task_id": task_id,
+                "kind": kind,
+                "attempts": 0,
+                "next_retry_at": time.time() + 15.0,
+            }
+        )
+    except RedisError:
+        logger.warning("Redis feishu retry enqueue failed")
 
 
 @app.get("/health")
@@ -691,11 +742,21 @@ def _serialize_task_item(
             experiment[key] = val
 
     live_progress = None
+    heartbeat_stale = False
     if task.status == "running":
+        agent_alive = True
         try:
             live_progress = redis_client.get_task_progress(task.id)
+            agent_alive = redis_client.is_agent_alive(task.agent_id)
         except RedisError:
             live_progress = None
+            agent_alive = True
+        heartbeat_stale = (
+            live_progress is None
+            and not agent_alive
+            and isinstance(duration_sec, (int, float))
+            and duration_sec >= 90.0
+        )
 
     item: dict[str, Any] = {
         "id": task.id,
@@ -715,6 +776,7 @@ def _serialize_task_item(
         "experiment": experiment,
         "diagnosis": diagnosis,
         "live_progress": live_progress,
+        "heartbeat_stale": heartbeat_stale,
     }
     if include_logs:
         item["tail_logs"] = (task.tail_logs or "")[-8000:]
@@ -1002,6 +1064,8 @@ def finish_task(
             run_monitor.notify(current_user, task, notify_health)
         if not current_user.feishu_open_id:
             return {"status": task.status, "notify_status": "user_not_bound", "awaiting_command": False}
+        if _is_user_muted(getattr(current_user, "id", None)):
+            return {"status": task.status, "notify_status": "muted", "awaiting_command": False}
         sent = send_data_card(current_user.feishu_open_id, task, data_outcome)
         if not sent:
             run_monitor.add_event(db, task, "card_notify_failed", {"error": "send_failed"})
@@ -1043,8 +1107,27 @@ def finish_task(
             run_monitor.notify(current_user, task, notify_health)
         notify_status = "user_not_bound"
         if current_user.feishu_open_id:
-            sent = send_success_card(current_user.feishu_open_id, task, duration_sec, experiment)
-            notify_status = "sent" if sent else "send_failed"
+            if _is_user_muted(getattr(current_user, "id", None)):
+                notify_status = "muted"
+            else:
+                sent = send_success_card(current_user.feishu_open_id, task, duration_sec, experiment)
+                notify_status = "sent" if sent else "send_failed"
+                if not sent:
+                    db.add(
+                        TaskEvent(
+                            task_id=task.id,
+                            event_type="card_notify_failed",
+                            actor="server",
+                            payload={"kind": "success_card", "error": "send_failed"},
+                        )
+                    )
+                    db.commit()
+                    _enqueue_feishu_card_retry(
+                        current_user.feishu_open_id,
+                        build_success_card(task, duration_sec, experiment),
+                        task.id,
+                        "success_card",
+                    )
         try:
             redis_client.reset_retry_count(root_task_id)
         except RedisError:
@@ -1100,9 +1183,17 @@ def finish_task(
             "notify_status": "user_not_bound",
             "error_type": diagnosis.get("error_type"),
         }
+    if _is_user_muted(getattr(user, "id", None)):
+        return {
+            "status": "failed",
+            "awaiting_command": False,
+            "notify_status": "muted",
+            "error_type": diagnosis.get("error_type"),
+        }
 
     agent = db.get(Agent, task.agent_id)
     notify_error = ""
+    card_meta: dict[str, Any] = {}
     try:
         sent = send_failure_card(
             user.feishu_open_id,
@@ -1112,6 +1203,7 @@ def finish_task(
             diagnosis=diagnosis,
             retry_count=task.retry_count,
             max_retries=server_config.MAX_AUTO_RETRIES,
+            out_meta=card_meta,
         )
         if not sent:
             notify_error = "send_failed"
@@ -1129,6 +1221,19 @@ def finish_task(
             )
         )
         db.commit()
+        _enqueue_feishu_card_retry(
+            user.feishu_open_id,
+            build_failure_card(
+                task,
+                user,
+                agent,
+                diagnosis=diagnosis,
+                retry_count=task.retry_count,
+                max_retries=server_config.MAX_AUTO_RETRIES,
+            ),
+            task.id,
+            "failure_card",
+        )
         return {
             "status": "failed",
             "awaiting_command": False,
@@ -1136,16 +1241,19 @@ def finish_task(
             "error_type": diagnosis.get("error_type"),
         }
 
+    notified_payload: dict[str, Any] = {
+        "task_id": task.id,
+        "error_type": diagnosis.get("error_type"),
+        "source": diagnosis.get("source"),
+    }
+    if card_meta.get("message_id"):
+        notified_payload["message_id"] = card_meta["message_id"]
     db.add(
         TaskEvent(
             task_id=task.id,
             event_type="card_notified",
             actor="server",
-            payload={
-                "task_id": task.id,
-                "error_type": diagnosis.get("error_type"),
-                "source": diagnosis.get("source"),
-            },
+            payload=notified_payload,
         )
     )
     db.commit()
@@ -1264,4 +1372,20 @@ def report_action_result(
     if (body.action == "restart_lower_bs" and task.status == "action_received"
             and latest_payload(db, task.id, "task_started").get("monitor_protocol") == 1):
         run_monitor.notify(current_user, task, "action_received")
+    if body.action in ("restart_lower_bs", "abort", "ignore") and not command.get("data_task"):
+        message_id = _latest_card_message_id(db, task.id)
+        if message_id:
+            try:
+                patch_failure_card_receipt(
+                    message_id,
+                    task,
+                    current_user,
+                    db.get(Agent, task.agent_id),
+                    _latest_diagnosis(db, task.id),
+                    action=body.action,
+                    status=task.status,
+                    detail=detail,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Patch failure card receipt failed: %s", type(exc).__name__)
     return {"task_id": task.id, "status": task.status}

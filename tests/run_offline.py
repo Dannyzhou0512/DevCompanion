@@ -36,6 +36,18 @@ class MemoryRedis:
     def exists(self, key):
         return self.get(key) is not None
 
+    def ttl(self, key):
+        if self.get(key) is None:
+            return -2
+        exp = self.expires.get(key)
+        if exp is None:
+            return -1
+        return max(0, int(exp - time.monotonic()))
+
+    def llen(self, key):
+        queue = self.get(key)
+        return len(queue) if isinstance(queue, deque) else 0
+
     def incr(self, key):
         value = int(self.get(key) or 0) + 1
         self.values[key] = value
@@ -85,15 +97,16 @@ def main():
     with patch("dotenv.load_dotenv", return_value=False):
         from server.redis_client import redis_client
         from tests import (eval_devcompanion, eval_metrics, test_client_onboarding, test_data_sentinel,
-                           test_hardening, test_round2_perf_compat, test_run_monitor, test_server_ops,
-                           test_stage4_unit, test_stage5_unit, test_web_admin)
+                           test_feishu_polish, test_hardening, test_round2_perf_compat, test_run_monitor,
+                           test_server_ops, test_stage4_unit, test_stage5_unit, test_web_admin)
 
         with patch.object(redis_client, "client", MemoryRedis()):
             results = [suite.main() for suite in (test_stage4_unit, test_stage5_unit, eval_devcompanion, eval_metrics)]
             suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromModule(module)
                                        for module in (test_hardening, test_run_monitor, test_data_sentinel,
                                                       test_client_onboarding, test_server_ops,
-                                                      test_round2_perf_compat, test_web_admin))
+                                                      test_round2_perf_compat, test_web_admin,
+                                                      test_feishu_polish))
             results.append(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
     loop.run_until_complete(loop.shutdown_asyncgens())
     loop.close()

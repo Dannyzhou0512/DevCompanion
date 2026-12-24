@@ -92,7 +92,7 @@ devcompanion run -- python train.py --batch-size 64
 | **训练崩溃** | 日志先在本机脱敏，结合规则引擎或可选 LLM 诊断根因；支持对常见批大小参数（`--batch-size`、`--batch_size`、`--per-device-train-batch-size`、`--per_device_train_batch_size`、`--micro-batch-size`、`--micro_batch_size`）的 CUDA OOM 一键降参重跑。 |
 | **疑似假死** | 结合日志静默与进程树 CPU/GPU 活跃度采样，低误报预警；可在飞书点击「继续等待」或「强行重启」。 |
 | **下载或清洗** | 原始路径与下载凭据留在本地，飞书仅收状态与文件摘要；满足校验条件的 HTTP(S) 下载可续传，清洗失败可重跑。 |
-| **随时查进度** | 飞书私聊发送 `status` 随时查看运行中任务耗时与最新指标，或在 Web 端 `/tasks` 看板查看全部历史记录。 |
+| **随时查进度** | 飞书私聊发送 `status` 随时接收结构化任务卡片（含失联检测与网页直达），也可发 `mute 2h` / `unmute` 控制夜间免打扰或打开 `/tasks` 看板。 |
 
 ---
 
@@ -101,7 +101,7 @@ devcompanion run -- python train.py --batch-size 64
 客户端需要 **Python 3.10+**，支持 **Windows / Linux / macOS**。如果团队还没有网关，请先阅读[服务端部署](#服务端部署)。
 
 1. 向管理员领取网关地址、本人专用 API Token 和团队机器人入口（也可直接打开团队网关的 `/setup` 网页向导按步骤完成，支持一键生成 VS Code / PyCharm 配置）。
-2. 在飞书**私聊**机器人，发送 `bind <你的API Token>`（换成本人的 Token，去掉尖括号），再发送 `ping` 确认账号名；训练期间可随时发 `status` 查看实时进度。
+2. 在飞书**私聊**机器人，发送 `bind <你的API Token>`（仅限单聊，换成本人的 Token 去掉尖括号），再发送 `ping` 确认账号名；日常可用 `status` 查进度卡片、`mute 2h` / `unmute` 切换夜间免打扰、`unbind` 自助解绑或 `help` 查看全部指令。
 3. 在训练机安装客户端并完成一次性登录与自检：
 
 ```sh
@@ -394,7 +394,7 @@ python -m server.manage_users unbind <用户名>   # 解除飞书绑定，允许
 
 - 补齐 Linux GPU 与原生 `aria2c` 真机覆盖。
 - Python / Jupyter 极简 SDK 接入与多实验指标 CSV 导出。
-- 飞书离线补发与防打扰状态机。
+- 面向海外用户的多通道通知扩展（Telegram / Slack / Discord）。
 
 ## 排障与验收
 

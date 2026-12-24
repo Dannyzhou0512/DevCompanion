@@ -19,7 +19,9 @@ from sqlalchemy.orm import Session
 
 from server.bitable_sync import push_fields_to_bitable
 from server.db import SessionLocal
+from server.feishu_bot import _send_interactive_card
 from server.models import BitableOutbox, utcnow
+from server.redis_client import redis_client
 from server.sanitizer import sanitize_text
 
 logger = logging.getLogger(__name__)
@@ -119,10 +121,67 @@ def _format_stats(stats: dict[str, int]) -> str:
     )
 
 
+def drain_feishu_retry_queue(
+    *,
+    max_attempts: int = 3,
+    limit: int = 20,
+    sender: Callable[[str, dict[str, Any]], bool] | None = None,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Drain due failed Feishu notification cards from Redis with bounded backoff."""
+    stats = {"scanned": 0, "sent": 0, "requeued": 0, "dropped": 0}
+    send_fn = sender or _send_interactive_card
+    requeue: list[dict[str, Any]] = []
+    for _ in range(limit):
+        try:
+            item = redis_client.pop_feishu_retry()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("feishu retry pop failed: %s", type(exc).__name__)
+            break
+        if item is None:
+            break
+        stats["scanned"] += 1
+        current_time = time.time() if now is None else now
+        next_at = item.get("next_retry_at", 0)
+        if isinstance(next_at, (int, float)) and next_at > current_time:
+            requeue.append(item)
+            stats["requeued"] += 1
+            continue
+        open_id = item.get("open_id")
+        card = item.get("card")
+        if not isinstance(open_id, str) or not open_id or not isinstance(card, dict):
+            stats["dropped"] += 1
+            continue
+        try:
+            ok = bool(send_fn(open_id, card))
+        except Exception:  # noqa: BLE001
+            ok = False
+        if ok:
+            stats["sent"] += 1
+            continue
+        attempts = int(item.get("attempts", 0)) + 1
+        if attempts >= max_attempts:
+            stats["dropped"] += 1
+            continue
+        item["attempts"] = attempts
+        item["next_retry_at"] = current_time + _backoff_delay(attempts)
+        requeue.append(item)
+        stats["requeued"] += 1
+
+    for pending in requeue:
+        try:
+            redis_client.enqueue_feishu_retry(pending)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("feishu retry requeue failed: %s", type(exc).__name__)
+            break
+    return stats
+
+
 def run_once(*, max_attempts: int, limit: int) -> int:
     with SessionLocal() as db:
         stats = process_outbox_batch(db, max_attempts=max_attempts, limit=limit)
-    print(f"[outbox] once {_format_stats(stats)}", flush=True)
+    retry_stats = drain_feishu_retry_queue()
+    print(f"[outbox] once {_format_stats(stats)} feishu_retry={retry_stats}", flush=True)
     return 0
 
 
@@ -139,7 +198,8 @@ def run_forever(*, interval: int, max_attempts: int, limit: int) -> int:
                     max_attempts=max_attempts,
                     limit=limit,
                 )
-            print(f"[outbox] {_format_stats(stats)}", flush=True)
+            retry_stats = drain_feishu_retry_queue()
+            print(f"[outbox] {_format_stats(stats)} feishu_retry={retry_stats}", flush=True)
             time.sleep(interval)
     except KeyboardInterrupt:
         print("\n[outbox] 已收到中断信号，安全退出。", flush=True)

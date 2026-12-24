@@ -5,6 +5,7 @@ import hashlib
 import html
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -16,6 +17,8 @@ from lark_oapi.api.im.v1 import (
     CreateMessageRequest,
     CreateMessageRequestBody,
     P2ImMessageReceiveV1,
+    PatchMessageRequest,
+    PatchMessageRequestBody,
 )
 from lark_oapi.event.callback.model.p2_card_action_trigger import (
     P2CardActionTrigger,
@@ -97,7 +100,12 @@ def _is_retryable_response(response: Any) -> bool:
     return isinstance(status, int) and (status == 429 or status >= 500)
 
 
-def _send_message_with_retry(request: CreateMessageRequest, *, label: str) -> bool:
+def _send_message_with_retry(
+    request: CreateMessageRequest,
+    *,
+    label: str,
+    out_meta: dict[str, Any] | None = None,
+) -> bool:
     try:
         client = _build_client()
     except Exception as exc:  # noqa: BLE001
@@ -119,6 +127,10 @@ def _send_message_with_retry(request: CreateMessageRequest, *, label: str) -> bo
             return False
 
         if response.success():
+            if isinstance(out_meta, dict):
+                msg_id = getattr(getattr(response, "data", None), "message_id", None)
+                if isinstance(msg_id, str) and msg_id:
+                    out_meta["message_id"] = msg_id
             return True
         if attempt < SEND_MAX_RETRIES and _is_retryable_response(response):
             backoff = SEND_RETRY_BACKOFF_SEC[min(attempt, len(SEND_RETRY_BACKOFF_SEC) - 1)]
@@ -130,6 +142,55 @@ def _send_message_with_retry(request: CreateMessageRequest, *, label: str) -> bo
             getattr(response, "code", None),
             getattr(response, "msg", None),
             response.get_log_id() if hasattr(response, "get_log_id") else None,
+        )
+        return False
+    return False
+
+
+def patch_interactive_card(message_id: str, card: dict) -> bool:
+    """使用飞书 im.v1.message.patch 原地更新既有卡片（如回写客户端回执状态）。"""
+    if not message_id:
+        return False
+    try:
+        client = _build_client()
+        request = (
+            PatchMessageRequest.builder()
+            .message_id(message_id)
+            .request_body(
+                PatchMessageRequestBody.builder()
+                .content(json.dumps(card, ensure_ascii=False))
+                .build()
+            )
+            .build()
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("构造更新卡片请求异常: %s", type(exc).__name__)
+        return False
+
+    for attempt in range(SEND_MAX_RETRIES + 1):
+        try:
+            response = client.im.v1.message.patch(request)
+        except (RuntimeError, ValueError) as exc:
+            logger.warning("更新交互卡片异常: %s", type(exc).__name__)
+            return False
+        except Exception as exc:  # noqa: BLE001
+            if attempt < SEND_MAX_RETRIES:
+                backoff = SEND_RETRY_BACKOFF_SEC[min(attempt, len(SEND_RETRY_BACKOFF_SEC) - 1)]
+                time.sleep(backoff)
+                continue
+            logger.warning("更新交互卡片异常（已重试 %d 次）: %s", attempt, type(exc).__name__)
+            return False
+
+        if response.success():
+            return True
+        if attempt < SEND_MAX_RETRIES and _is_retryable_response(response):
+            backoff = SEND_RETRY_BACKOFF_SEC[min(attempt, len(SEND_RETRY_BACKOFF_SEC) - 1)]
+            time.sleep(backoff)
+            continue
+        logger.warning(
+            "更新交互卡片失败 code=%s msg=%s",
+            getattr(response, "code", None),
+            getattr(response, "msg", None),
         )
         return False
     return False
@@ -250,6 +311,18 @@ def _card_context(
     }
 
 
+def _dashboard_link_button(label: str = "打开网页任务看板") -> dict[str, Any] | None:
+    base = (getattr(server_config, "DC_PUBLIC_URL", "") or "").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        return None
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label},
+        "type": "default",
+        "url": f"{base}/tasks",
+    }
+
+
 def _summary_elements(ctx: dict[str, Any]) -> list[dict[str, Any]]:
     user_machine = f"{_escape_md(ctx['username'])} / {_escape_md(ctx['agent_label'])}"
     if ctx["hostname"]:
@@ -351,6 +424,9 @@ def build_failure_card(
             }
         )
 
+    web_btn = _dashboard_link_button("网页详情")
+    if web_btn is not None:
+        actions.append(web_btn)
     elements.append({"tag": "action", "actions": actions})
 
     return {
@@ -397,6 +473,9 @@ def _build_processed_card(
         footer = f"⚠️ 已达最大自动重试次数（{limit} 次），已触发熔断，请人工排查。"
 
     elements.append({"tag": "markdown", "content": footer})
+    web_btn = _dashboard_link_button("查看网页任务看板")
+    if web_btn is not None:
+        elements.append({"tag": "action", "actions": [web_btn]})
     return {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -405,6 +484,49 @@ def _build_processed_card(
         },
         "elements": elements,
     }
+
+
+def patch_failure_card_receipt(
+    message_id: str,
+    task: Task,
+    user: User,
+    agent: Agent | None,
+    diagnosis: dict[str, Any] | None,
+    *,
+    action: str,
+    status: str,
+    detail: str = "",
+) -> bool:
+    """客户端回执后二次刷新既有飞书卡片，展示最终执行结果。"""
+    if not message_id:
+        return False
+    ctx = _card_context(task, user, agent, diagnosis)
+    elements = _summary_elements(ctx)
+    detail_note = f"（{detail[:200]}）" if detail else ""
+    if status == "action_received" and action == "restart_lower_bs":
+        template, title = "blue", "客户端已确认重启"
+        footer = f"✅ 客户端已收到降参重启指令并开始重跑{detail_note}"
+    elif status == "cannot_downscale":
+        template, title = "orange", "无法自动降参（需人工介入）"
+        footer = f"⚠️ 客户端回报无法继续降低 batch-size{detail_note}，请人工排查。"
+    elif status == "circuit_broken":
+        template, title = "orange", "客户端已中止等待（已熔断）"
+        footer = f"⚠️ 客户端已确认收到熔断指令并安全退出{detail_note}。"
+    elif status == "ignored":
+        template, title = "grey", "客户端已忽略该任务"
+        footer = "✅ 客户端已确认忽略告警并退出等待。"
+    else:
+        return False
+    elements.append({"tag": "div", "text": {"tag": "plain_text", "content": footer}})
+    web_btn = _dashboard_link_button("查看网页任务看板")
+    if web_btn is not None:
+        elements.append({"tag": "action", "actions": [web_btn]})
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": template, "title": {"tag": "plain_text", "content": title}},
+        "elements": elements,
+    }
+    return patch_interactive_card(message_id, card)
 
 
 def build_success_card(task: Task, duration_sec: float | None, experiment: dict) -> dict:
@@ -426,10 +548,16 @@ def build_success_card(task: Task, duration_sec: float | None, experiment: dict)
             lines.append(f"{label} " + " · ".join(f"{name}={value}" for name, value in values.items()))
     if not (experiment.get("best_metrics") or experiment.get("final_metrics")):
         lines.append("任务已成功完成，日志中未识别到训练指标。")
+    elements: list[dict[str, Any]] = [
+        {"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(lines)}}
+    ]
+    web_btn = _dashboard_link_button("查看网页任务看板")
+    if web_btn is not None:
+        elements.append({"tag": "action", "actions": [web_btn]})
     return {
         "config": {"wide_screen_mode": True},
         "header": {"template": "green", "title": {"tag": "plain_text", "content": "实验成功喜报"}},
-        "elements": [{"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(lines)}}],
+        "elements": elements,
     }
 
 
@@ -442,7 +570,12 @@ def send_success_card(open_id: str, task: Task, duration_sec: float | None, expe
         return False
 
 
-def _send_interactive_card(open_id: str, card: dict) -> bool:
+def _send_interactive_card(
+    open_id: str,
+    card: dict,
+    *,
+    out_meta: dict[str, Any] | None = None,
+) -> bool:
     request = (
         CreateMessageRequest.builder()
         .receive_id_type("open_id")
@@ -455,6 +588,8 @@ def _send_interactive_card(open_id: str, card: dict) -> bool:
         )
         .build()
     )
+    if out_meta is not None:
+        return _send_message_with_retry(request, label="发送交互卡片", out_meta=out_meta)
     return _send_message_with_retry(request, label="发送交互卡片")
 
 
@@ -490,6 +625,7 @@ def send_monitor_card(open_id: str, task: Task, event: str, incident=None) -> bo
             )
         ]})
     return _send_interactive_card(open_id, {
+        "config": {"wide_screen_mode": True},
         "header": {"template": color, "title": {"tag": "plain_text", "content": title}},
         "elements": elements,
     })
@@ -514,8 +650,12 @@ def build_data_card(task, outcome):
             }
             for action in outcome["actions"]
         ]})
-    return {"header": {"template": "green" if reason == "ready" else "orange",
-                       "title": {"tag": "plain_text", "content": title}}, "elements": elements}
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": "green" if reason == "ready" else "orange",
+                   "title": {"tag": "plain_text", "content": title}},
+        "elements": elements,
+    }
 
 
 def send_data_card(open_id, task, outcome):
@@ -534,6 +674,8 @@ def send_failure_card(
     diagnosis: dict[str, Any] | None = None,
     retry_count: int | None = None,
     max_retries: int | None = None,
+    *,
+    out_meta: dict[str, Any] | None = None,
 ) -> bool:
     """向单聊用户发送失败告警交互卡片。"""
     try:
@@ -545,6 +687,8 @@ def send_failure_card(
             retry_count=retry_count,
             max_retries=max_retries,
         )
+        if out_meta is not None:
+            return _send_interactive_card(open_id, card, out_meta=out_meta)
         return _send_interactive_card(open_id, card)
     except Exception as exc:  # noqa: BLE001
         logger.warning("发送失败卡片异常: %s", type(exc).__name__)
@@ -600,6 +744,12 @@ def _bind_user(open_id: str, token: str) -> str:
         if user.feishu_open_id == open_id:
             return f"绑定成功：当前账号已经是 {user.username}，无需重复绑定。"
 
+        if user.feishu_open_id and user.feishu_open_id != open_id:
+            return (
+                f"绑定失败：账号 {user.username} 已绑定其他飞书账号，已拒绝覆盖。"
+                "如需换绑，请由原飞书发送 unbind 或联系管理员解绑后再绑定。"
+            )
+
         user.feishu_open_id = open_id
         try:
             db.commit()
@@ -608,6 +758,102 @@ def _bind_user(open_id: str, token: str) -> str:
             logger.warning("bind commit failed: %s", type(exc).__name__)
             return "绑定失败：该飞书账号可能已被其他用户绑定，请稍后重试。"
         return f"绑定成功：{user.username}，后续任务告警将推送到此飞书账号。"
+
+
+def _unbind_user(open_id: str) -> str:
+    with SessionLocal() as db:
+        user = db.scalar(
+            select(User).where(
+                User.feishu_open_id == open_id,
+                User.is_active.is_(True),
+            )
+        )
+        if user is None:
+            return "当前飞书尚未绑定任何启用中的账号，无需解绑。"
+        username = user.username
+        user.feishu_open_id = None
+        db.commit()
+    return f"已解除账号 {username} 与当前飞书的绑定。如需重新绑定，请发送：bind <你的Token>"
+
+
+_MUTE_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr)?$", re.I)
+DEFAULT_MUTE_SEC = 7200
+MAX_MUTE_SEC = 86400
+
+
+def _parse_mute_duration(raw: str) -> int | None:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return DEFAULT_MUTE_SEC
+    match = _MUTE_DURATION_RE.fullmatch(cleaned)
+    if not match:
+        return None
+    amount = float(match.group(1))
+    unit = match.group(2) or "m"
+    if unit.startswith("h"):
+        seconds = int(amount * 3600)
+    elif unit.startswith("m"):
+        seconds = int(amount * 60)
+    else:
+        seconds = int(amount)
+    if seconds < 60 or seconds > MAX_MUTE_SEC:
+        return None
+    return seconds
+
+
+def _mute_user(open_id: str, duration_arg: str) -> str:
+    seconds = _parse_mute_duration(duration_arg)
+    if seconds is None:
+        return "时长格式无效，示例：mute 30m、mute 2h（支持 1 分钟至 24 小时，默认 2h）。"
+    with SessionLocal() as db:
+        user = db.scalar(
+            select(User).where(
+                User.feishu_open_id == open_id,
+                User.is_active.is_(True),
+            )
+        )
+        if user is None:
+            return "尚未绑定，请先发送：bind <你的Token>"
+        user_id = user.id
+    try:
+        redis_client.set_user_mute(user_id, seconds)
+    except RedisError:
+        return "设置免打扰失败（Redis 暂不可用），请稍后重试。"
+    return (
+        f"已开启免打扰（{_format_duration(seconds)}）。期间任务仍会正常归档到多维表格与网页看板，"
+        "常规卡片推送将暂停（严重熔断告警仍会通知），发送 unmute 可随时恢复。"
+    )
+
+
+def _unmute_user(open_id: str) -> str:
+    with SessionLocal() as db:
+        user = db.scalar(
+            select(User).where(
+                User.feishu_open_id == open_id,
+                User.is_active.is_(True),
+            )
+        )
+        if user is None:
+            return "尚未绑定，请先发送：bind <你的Token>"
+        user_id = user.id
+    try:
+        redis_client.clear_user_mute(user_id)
+    except RedisError:
+        return "关闭免打扰失败（Redis 暂不可用），请稍后重试。"
+    return "已关闭免打扰，飞书任务通知已恢复正常推送。"
+
+
+def _help_text() -> str:
+    return (
+        "DevCompanion 飞书私聊指令：\n"
+        "• status — 查看运行中任务实时进度、失联提醒与最近实验\n"
+        "• ping — 查看当前绑定的账号名\n"
+        "• bind <Token> — 绑定个人 API Token（仅限私聊）\n"
+        "• unbind — 解除当前飞书绑定\n"
+        "• mute [时长] — 开启免打扰，如 mute 2h / mute 30m（默认 2h）\n"
+        "• unmute — 关闭免打扰，恢复推送\n"
+        "• help — 显示本帮助信息"
+    )
 
 
 def _query_bound_username(open_id: str) -> str | None:
@@ -661,7 +907,10 @@ _TASK_STATUS_ZH = {
 }
 
 
-def _query_user_status_text(open_id: str) -> str:
+STALE_HEARTBEAT_GRACE_SEC = 90.0
+
+
+def _query_user_status_data(open_id: str) -> dict[str, Any] | None:
     with SessionLocal() as db:
         user = db.scalar(
             select(User).where(
@@ -670,34 +919,46 @@ def _query_user_status_text(open_id: str) -> str:
             )
         )
         if user is None:
-            return "尚未绑定，请先发送：bind <你的Token>"
+            return None
 
         recent_tasks = list(
             db.scalars(
                 select(Task)
                 .where(Task.user_id == user.id)
                 .order_by(Task.started_at.desc())
-                .limit(10)
+                .limit(12)
             )
         )
         agents = {
             agent.id: agent.agent_name
             for agent in db.scalars(select(Agent).where(Agent.user_id == user.id))
         }
+        username = user.username
+        user_id = user.id
 
-    running = [t for t in recent_tasks if t.status == "running"][:5]
-    finished = [t for t in recent_tasks if t.status != "running"][:3]
+    mute_ttl = 0
+    try:
+        mute_ttl = redis_client.get_user_mute_ttl(user_id)
+    except RedisError:
+        mute_ttl = 0
 
-    lines = [f"账号：{user.username}"]
-    if running:
-        lines.append(f"\n【运行中任务（{len(running)}）】")
-        now = datetime.now(timezone.utc)
-        for task in running:
+    now = datetime.now(timezone.utc)
+    active_running: list[dict[str, Any]] = []
+    stale_running: list[dict[str, Any]] = []
+    finished: list[dict[str, Any]] = []
+
+    for task in recent_tasks:
+        machine = agents.get(task.agent_id, "unknown")
+        if task.status == "running":
             progress = None
+            agent_alive = False
             try:
                 progress = redis_client.get_task_progress(task.id)
+                agent_alive = redis_client.is_agent_alive(task.agent_id)
             except RedisError:
                 progress = None
+                agent_alive = True  # Redis unavailable -> avoid false stale warning
+
             elapsed = None
             if isinstance(progress, dict) and isinstance(progress.get("elapsed_sec"), (int, float)):
                 elapsed = float(progress["elapsed_sec"])
@@ -706,26 +967,123 @@ def _query_user_status_text(open_id: str) -> str:
                 if started.tzinfo is None:
                     started = started.replace(tzinfo=timezone.utc)
                 elapsed = max(0.0, (now - started).total_seconds())
-            machine = agents.get(task.agent_id, "unknown")
-            header = f"• {task.task_name or task.id[:8]}（{machine}，已运行 {_format_duration(elapsed)}）"
-            metrics_text = _format_metrics_inline(progress)
-            if metrics_text:
-                header += f"\n  进度：{metrics_text}"
+
+            is_stale = (
+                progress is None
+                and not agent_alive
+                and elapsed is not None
+                and elapsed >= STALE_HEARTBEAT_GRACE_SEC
+            )
+            item = {
+                "task_name": task.task_name or task.id[:8],
+                "machine": machine,
+                "elapsed": elapsed,
+                "metrics": _format_metrics_inline(progress),
+            }
+            if is_stale:
+                if len(stale_running) < 3:
+                    stale_running.append(item)
+            elif len(active_running) < 5:
+                active_running.append(item)
+        elif len(finished) < 3:
+            finished.append(
+                {
+                    "task_name": task.task_name or task.id[:8],
+                    "label": _TASK_STATUS_ZH.get(task.status, task.status),
+                    "summary": (task.summary or "").strip()[:60],
+                }
+            )
+
+    return {
+        "username": username,
+        "mute_ttl": mute_ttl,
+        "running": active_running,
+        "stale": stale_running,
+        "finished": finished,
+    }
+
+
+def _query_user_status_text(open_id: str) -> str:
+    data = _query_user_status_data(open_id)
+    if data is None:
+        return "尚未绑定，请先发送：bind <你的Token>"
+
+    lines = [f"账号：{data['username']}"]
+    if data["mute_ttl"] > 0:
+        lines.append(f"免打扰：已开启（剩余约 {_format_duration(data['mute_ttl'])}）")
+
+    if data["running"]:
+        lines.append(f"\n【运行中任务（{len(data['running'])}）】")
+        for item in data["running"]:
+            header = f"• {item['task_name']}（{item['machine']}，已运行 {_format_duration(item['elapsed'])}）"
+            if item["metrics"]:
+                header += f"\n  进度：{item['metrics']}"
             lines.append(header)
     else:
-        lines.append("\n当前无运行中任务。")
+        lines.append("\n当前无活跃运行中任务。")
 
-    if finished:
+    if data["stale"]:
+        lines.append(f"\n【疑似心跳失联（{len(data['stale'])}，终端可能已异常退出）】")
+        for item in data["stale"]:
+            lines.append(
+                f"• {item['task_name']}（{item['machine']}，距启动 {_format_duration(item['elapsed'])}）"
+            )
+
+    if data["finished"]:
         lines.append("\n【最近结束任务】")
-        for task in finished:
-            label = _TASK_STATUS_ZH.get(task.status, task.status)
-            summary = (task.summary or "").strip()
-            detail = f" · {summary[:60]}" if summary else ""
-            lines.append(f"• [{label}] {task.task_name or task.id[:8]}{detail}")
-    elif not running:
+        for item in data["finished"]:
+            detail = f" · {item['summary']}" if item["summary"] else ""
+            lines.append(f"• [{item['label']}] {item['task_name']}{detail}")
+    elif not data["running"] and not data["stale"]:
         lines.append("暂无历史任务记录。")
 
     return "\n".join(lines)
+
+
+def build_status_card(open_id: str) -> dict | None:
+    data = _query_user_status_data(open_id)
+    if data is None:
+        return None
+    md_parts = [f"**当前账号**：{_escape_md(data['username'])}"]
+    if data["mute_ttl"] > 0:
+        md_parts.append(f"**免打扰**：已开启（剩余约 {_format_duration(data['mute_ttl'])}）")
+
+    if data["running"]:
+        running_lines = [f"**运行中任务（{len(data['running'])}）**"]
+        for item in data["running"]:
+            line = f"• **{_escape_md(item['task_name'])}**（{_escape_md(item['machine'])} · {_format_duration(item['elapsed'])}）"
+            if item["metrics"]:
+                line += f"\n  {_escape_md(item['metrics'])}"
+            running_lines.append(line)
+        md_parts.append("\n".join(running_lines))
+    else:
+        md_parts.append("**运行中任务**：当前无活跃任务")
+
+    if data["stale"]:
+        stale_lines = [f"**疑似心跳失联（{len(data['stale'])}）**"]
+        for item in data["stale"]:
+            stale_lines.append(
+                f"• {_escape_md(item['task_name'])}（{_escape_md(item['machine'])} · 距启动 {_format_duration(item['elapsed'])}，终端可能已中断）"
+            )
+        md_parts.append("\n".join(stale_lines))
+
+    if data["finished"]:
+        fin_lines = ["**最近结束任务**"]
+        for item in data["finished"]:
+            detail = f" · {_escape_md(item['summary'])}" if item["summary"] else ""
+            fin_lines.append(f"• [{_escape_md(item['label'])}] {_escape_md(item['task_name'])}{detail}")
+        md_parts.append("\n".join(fin_lines))
+
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": "\n\n".join(md_parts)}]
+    web_btn = _dashboard_link_button("打开网页任务看板")
+    if web_btn is not None:
+        elements.append({"tag": "action", "actions": [web_btn]})
+    color = "blue" if data["running"] else ("orange" if data["stale"] else "green")
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": color, "title": {"tag": "plain_text", "content": "DevCompanion 任务状态"}},
+        "elements": elements,
+    }
 
 
 def _handle_message_event(event: P2ImMessageReceiveV1) -> None:
@@ -750,15 +1108,27 @@ def _handle_message_event(event: P2ImMessageReceiveV1) -> None:
     if not text:
         return
 
-    reply: str
     parts = text.split(maxsplit=1)
     command = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    chat_type = (getattr(message, "chat_type", None) or "").strip().lower()
+    if chat_type and chat_type != "p2p":
+        if command == "bind":
+            send_text_message(
+                open_id,
+                "安全提示：禁止在群聊中执行 bind 绑定指令。"
+                "你的 API Token 可能已在群内暴露，请立即联系管理员轮换 Token，随后在机器人私聊中重新绑定。",
+            )
+        return
+
     if command == "bind":
-        token = parts[1].strip() if len(parts) > 1 else ""
-        if not token:
+        if not arg:
             reply = "请发送：bind <你的Token>"
         else:
-            reply = _bind_user(open_id, token)
+            reply = _bind_user(open_id, arg)
+    elif command == "unbind":
+        reply = _unbind_user(open_id)
     elif command == "ping":
         username = _query_bound_username(open_id)
         if username:
@@ -766,9 +1136,18 @@ def _handle_message_event(event: P2ImMessageReceiveV1) -> None:
         else:
             reply = "尚未绑定，请先发送：bind <你的Token>"
     elif command == "status":
+        card = build_status_card(open_id)
+        if card is not None and _send_interactive_card(open_id, card):
+            return
         reply = _query_user_status_text(open_id)
+    elif command == "mute":
+        reply = _mute_user(open_id, arg)
+    elif command == "unmute":
+        reply = _unmute_user(open_id)
+    elif command in ("help", "帮助", "?", "？"):
+        reply = _help_text()
     else:
-        reply = "未知指令。可用指令：status（查看任务进度）、ping（查看绑定状态）、bind <你的Token>（绑定飞书账号）。"
+        reply = "未知指令。发送 help 查看可用指令，或发送 status 查看当前任务进度。"
 
     send_text_message(open_id, reply)
 
@@ -915,6 +1294,13 @@ def _handle_data_action(db, task, action, outcome):
 
 
 def _handle_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerResponse:
+    event_id = getattr(getattr(event, "header", None), "event_id", None)
+    if isinstance(event_id, str) and event_id:
+        try:
+            if redis_client.is_card_event_processed(event_id):
+                return _toast_response("该操作已处理，请勿重复操作")
+        except RedisError:
+            pass
     payload = event.event
     operator = payload.operator if payload else None
     open_id = getattr(operator, "open_id", None)
@@ -937,12 +1323,24 @@ def _handle_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerRespon
         if value.get("agent_id") and value["agent_id"] != task.agent_id:
             return _toast_response("卡片与任务所属 Agent 不匹配", "error")
         if action in HANG_ACTIONS:
-            return _handle_hang_action(db, task, value.get("incident_id"), action)
+            resp = _handle_hang_action(db, task, value.get("incident_id"), action)
+            if isinstance(event_id, str) and event_id and getattr(resp, "card", None) is not None:
+                try:
+                    redis_client.mark_card_event_processed(event_id)
+                except RedisError:
+                    pass
+            return resp
         if task.status != "failed":
             return _toast_response("该任务已处理，请勿重复操作")
         data_outcome = latest_payload(db, task.id, "data_outcome")
         if data_outcome:
-            return _handle_data_action(db, task, action, data_outcome)
+            resp = _handle_data_action(db, task, action, data_outcome)
+            if isinstance(event_id, str) and event_id and getattr(resp, "card", None) is not None:
+                try:
+                    redis_client.mark_card_event_processed(event_id)
+                except RedisError:
+                    pass
+            return resp
         if action in data_tasks.DATA_ACTIONS or latest_payload(
             db, task.id, "task_started"
         ).get("task_type", "train") != "train":
@@ -1021,6 +1419,11 @@ def _handle_card_action(event: P2CardActionTrigger) -> P2CardActionTriggerRespon
             },
         ))
         db.commit()
+        if isinstance(event_id, str) and event_id:
+            try:
+                redis_client.mark_card_event_processed(event_id)
+            except RedisError:
+                pass
         try:
             redis_client.push_command(task.agent_id, command)
             if new_count is not None:

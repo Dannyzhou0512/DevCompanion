@@ -94,5 +94,50 @@ class RedisClient:
     def delete_task_progress(self, task_id: str) -> None:
         self.client.delete(self._key("progress", task_id))
 
+    def set_user_mute(self, user_id: int, duration_sec: int) -> None:
+        self.client.set(self._key("mute", str(user_id)), "1", ex=max(1, int(duration_sec)))
+
+    def get_user_mute_ttl(self, user_id: int) -> int:
+        ttl_fn = getattr(self.client, "ttl", None)
+        if callable(ttl_fn):
+            try:
+                value = int(ttl_fn(self._key("mute", str(user_id))))
+                return value if value > 0 else 0
+            except (TypeError, ValueError):
+                return 0
+        return 1 if self.client.exists(self._key("mute", str(user_id))) else 0
+
+    def is_user_muted(self, user_id: int) -> bool:
+        return bool(self.client.exists(self._key("mute", str(user_id))))
+
+    def clear_user_mute(self, user_id: int) -> None:
+        self.client.delete(self._key("mute", str(user_id)))
+
+    def is_card_event_processed(self, event_id: str) -> bool:
+        return bool(self.client.exists(self._key("card_event", event_id)))
+
+    def mark_card_event_processed(self, event_id: str, ttl: int = 300) -> None:
+        self.client.set(self._key("card_event", event_id), "1", ex=ttl)
+
+    def enqueue_feishu_retry(self, item: dict[str, Any], *, max_queue: int = 200) -> None:
+        key = self._key("feishu_retry")
+        llen_fn = getattr(self.client, "llen", None)
+        if callable(llen_fn) and int(llen_fn(key)) >= max_queue:
+            return
+        with self.client.pipeline(transaction=True) as pipe:
+            pipe.rpush(key, json.dumps(item, ensure_ascii=False))
+            pipe.expire(key, 3600)
+            pipe.execute()
+
+    def pop_feishu_retry(self) -> dict[str, Any] | None:
+        raw = self.client.lpop(self._key("feishu_retry"))
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
 
 redis_client = RedisClient()

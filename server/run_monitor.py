@@ -25,9 +25,20 @@ class MonitorEventIn(BaseModel):
     reason: Literal["progress", "wait_expired", "process_exited", "interrupted"] | None = None
 
 
+_BYPASS_MUTE_EVENTS = frozenset({"fast_crash", "budget_exhausted", "cleanup_failed", "recovery_stalled"})
+
+
 def notify(user, task, event, incident=None):
     if not user.feishu_open_id:
         return "user_not_bound"
+    if event not in _BYPASS_MUTE_EVENTS:
+        user_id = getattr(user, "id", None)
+        if user_id is not None:
+            try:
+                if redis_client.is_user_muted(user_id):
+                    return "muted"
+            except RedisError:
+                pass
     try:
         if send_monitor_card(user.feishu_open_id, task, event, incident):
             return "sent"
